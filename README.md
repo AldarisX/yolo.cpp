@@ -89,6 +89,8 @@ for r in results:
 
 设备选择、predict 参数和 C ABI 见 [python/README.md](python/README.md)。
 
+GitHub Actions 会为 Windows Python 3.10–3.13 构建带 **CPU + Vulkan** 后端的 wheel（不含 HIP），可从 Actions artifacts 或 Release 下载直接安装。
+
 ## 验证
 
 ```powershell

@@ -46,6 +46,9 @@ def _register_runtime_dirs() -> list:
     if os.name != "nt" or not hasattr(os, "add_dll_directory"):
         return []
     dirs: list[str] = []
+    here = Path(__file__).resolve().parent
+    if here.is_dir():
+        dirs.append(str(here))
     for extra in os.environ.get(_DLL_DIRS_ENV, "").split(os.pathsep):
         if extra and os.path.isdir(extra):
             dirs.append(extra)
@@ -74,15 +77,21 @@ def _find_dll() -> str:
             raise FileNotFoundError(f"{_DLL_ENV}={env} does not exist")
         return env
     here = Path(__file__).resolve().parent
+    repo_root = here.parent.parent
     names = ["yolocpp.dll", "libyolocpp.so", "libyolocpp.dylib"]
     roots = [
         here,
-        here.parent / "build" / "Release",
-        here.parent / "build",
-        here.parent / "build-hip" / "Release",
-        here.parent / "build-hip",
-        here.parent / "build-hip-104" / "Release",
+        repo_root / "build" / "Release",
+        repo_root / "build",
+        repo_root / "build-ci" / "Release",
+        repo_root / "build-ci",
+        repo_root / "build-vk" / "Release",
+        repo_root / "build-vk",
+        repo_root / "build-hip" / "Release",
+        repo_root / "build-hip",
+        repo_root / "build-hip-104" / "Release",
         Path.cwd() / "build" / "Release",
+        Path.cwd() / "build-vk" / "Release",
     ]
     for root in roots:
         for n in names:

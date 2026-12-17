@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=61", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -11,4 +11,8 @@ requires-python = ">=3.8"
 dependencies = ["numpy"]
 
 [tool.setuptools]
-py-modules = ["yolocpp"]
+packages = ["yolocpp"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+yolocpp = ["yolocpp.dll"]
