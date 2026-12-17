@@ -19,6 +19,7 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+import threading
 from importlib.metadata import PackageNotFoundError, version as _package_version
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -396,6 +397,7 @@ class YOLO:
         self.cpu_mask = cpu_mask
         self.threads = int(threads)
         self.fp16 = bool(fp16)
+        self._lock = threading.Lock()  # one native handle cannot be entered by two threads
 
         backend_name = str(backend if backend is not None else "cpu").strip().lower()
         backend_name = {"vk": "vulkan", "dnnl": "onednn"}.get(backend_name, backend_name)
@@ -568,16 +570,17 @@ class YOLO:
     def raw_outputs(self) -> list[np.ndarray]:
         """Raw graph outputs after the most recent predict()/call()."""
         api = _lib()
-        out = []
-        for shape in self.output_shapes():
-            n = int(np.prod(shape, dtype=np.int64))
-            buf = np.empty(n, dtype=np.float32)
-            ptr = buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-            got = api.lib.yolo_output_data(self._h, len(out), ptr, int(n))
-            if got < 0:
-                raise RuntimeError(f"yolo.cpp: {api.error()}")
-            out.append(buf.reshape(shape).copy())
-        return out
+        with self._lock:
+            out = []
+            for shape in self.output_shapes():
+                n = int(np.prod(shape, dtype=np.int64))
+                buf = np.empty(n, dtype=np.float32)
+                ptr = buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                got = api.lib.yolo_output_data(self._h, len(out), ptr, int(n))
+                if got < 0:
+                    raise RuntimeError(f"yolo.cpp: {api.error()}")
+                out.append(buf.reshape(shape).copy())
+            return out
 
     def bench(self, source: Any, reps: int = 20, warmup: int = 2) -> float:
         """Return backend run() milliseconds per call, excluding pre/post processing."""
@@ -586,7 +589,8 @@ class YOLO:
         arr = np.ascontiguousarray(arr, dtype=np.uint8)
         h, w = arr.shape[:2]
         ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte))
-        ms = api.lib.yolo_bench(self._h, ptr, int(w), int(h), int(is_bgr), int(reps), int(warmup))
+        with self._lock:
+            ms = api.lib.yolo_bench(self._h, ptr, int(w), int(h), int(is_bgr), int(reps), int(warmup))
         if ms < 0:
             raise RuntimeError(f"yolo.cpp: {api.error()}")
         return float(ms)
@@ -602,10 +606,11 @@ class YOLO:
             raise ValueError(f"expected HWC 3-channel image, got {img.shape}")
         h, w = img.shape[:2]
         out = np.zeros((int(max_det), 6), dtype=np.float32)
-        n = _check_ret(api.lib.yolo_detect(
-            self._h, img.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte)), w, h, int(bool(bgr)),
-            float(conf), float(iou), int(max_det),
-            out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), int(out.shape[0])))
+        with self._lock:
+            n = _check_ret(api.lib.yolo_detect(
+                self._h, img.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte)), w, h, int(bool(bgr)),
+                float(conf), float(iou), int(max_det),
+                out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), int(out.shape[0])))
         boxes = Boxes(out[:n].copy(), self.names)
         r = Results(boxes, (h, w), self.names, orig_img=img if keep_img else None)
         if verbose:

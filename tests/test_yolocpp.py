@@ -1,6 +1,8 @@
 import ctypes
 import os
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -17,6 +19,10 @@ class FakeLib:
         self.open_args = None
         self.last_detect = None
         self.closed = []
+        self._state_lock = threading.Lock()
+        self.detect_delay = 0.0
+        self.active_detects = 0
+        self.max_active_detects = 0
 
     def yolo_open_ex2(self, model, backend, threads, fp16, device):
         self.open_args = (model, backend, threads, fp16, device)
@@ -42,13 +48,22 @@ class FakeLib:
         return n
 
     def yolo_detect(self, handle, data, w, h, bgr, conf, iou, max_det, out, cap):
-        self.last_detect = {
-            "w": w, "h": h, "bgr": bgr, "conf": conf, "iou": iou,
-            "max_det": max_det, "cap": cap,
-        }
-        vals = (ctypes.c_float * 6)(1.0, 2.0, 11.0, 12.0, 0.9, 1.0)
-        ctypes.memmove(out, vals, ctypes.sizeof(vals))
-        return 1
+        with self._state_lock:
+            self.active_detects += 1
+            self.max_active_detects = max(self.max_active_detects, self.active_detects)
+        try:
+            if self.detect_delay:
+                time.sleep(self.detect_delay)
+            self.last_detect = {
+                "w": w, "h": h, "bgr": bgr, "conf": conf, "iou": iou,
+                "max_det": max_det, "cap": cap,
+            }
+            vals = (ctypes.c_float * 6)(1.0, 2.0, 11.0, 12.0, 0.9, 1.0)
+            ctypes.memmove(out, vals, ctypes.sizeof(vals))
+            return 1
+        finally:
+            with self._state_lock:
+                self.active_detects -= 1
 
     def yolo_output_count(self, handle):
         return 0
@@ -118,6 +133,25 @@ class BindingTests(unittest.TestCase):
         finally:
             if old is not None:
                 os.environ["YOLO_CPU"] = old
+
+    def test_same_model_serializes_concurrent_predict(self):
+        self.api.lib.detect_delay = 0.05
+        errors = []
+
+        def worker():
+            try:
+                self.model.predict(self.img, keep_img=False)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=2.0)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual(self.api.lib.max_active_detects, 1)
 
     def test_predict_defaults_match_ultralytics(self):
         results = self.model.predict(self.img)

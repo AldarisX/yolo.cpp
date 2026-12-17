@@ -74,6 +74,8 @@ build\Release\yolocpp.dll
 
 设备在后端创建 `YOLO` 对象时绑定；`device=-1` 表示自动选择。
 
+同一个 YOLO 实例内置实例级锁：多个线程并发调用 predict() 时会依次进入原生推理句柄，避免同时访问同一份输入、scratch 和输出缓冲。不同 YOLO 实例各有独立锁，互不阻塞。
+
 ```python
 import yolocpp
 
