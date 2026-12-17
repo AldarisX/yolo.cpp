@@ -1,0 +1,81 @@
+// softmax.comp - one workgroup per row, max-subtracted, over the last dimension.
+// v: 0 W (row length) 1 rows 2 xoff 3 yoff
+#version 460
+#if USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define ST float16_t
+#else
+#define ST float
+#endif
+
+#ifndef SOFTMAX_SUBGROUP
+#define SOFTMAX_SUBGROUP 0
+#endif
+#if SOFTMAX_SUBGROUP
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC { int v[32]; } pc;
+
+layout(binding = 0, std430) readonly buffer SX { ST x[]; };
+layout(binding = 1, std430) writeonly buffer SY { ST y[]; };
+
+shared float sred[256];
+
+#define P_W    pc.v[0]
+#define P_XOFF pc.v[2]
+#define P_YOFF pc.v[3]
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int row = int(gl_WorkGroupID.x);
+    const int base = P_XOFF + row * P_W;
+
+    float lmax = -3.4e38;
+    for (int j = int(tid); j < P_W; j += 256) lmax = max(lmax, float(x[base + j]));
+#if SOFTMAX_SUBGROUP
+    lmax = subgroupMax(lmax);
+    if (gl_SubgroupInvocationID == 0) sred[gl_SubgroupID] = lmax;
+    barrier();
+    if (gl_SubgroupID == 0) {
+        float v = gl_SubgroupInvocationID < gl_NumSubgroups ? sred[gl_SubgroupInvocationID] : -3.4e38;
+        v = subgroupMax(v);
+        if (gl_SubgroupInvocationID == 0) sred[0] = v;
+    }
+    barrier();
+#else
+    sred[tid] = lmax;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) sred[tid] = max(sred[tid], sred[tid + s]);
+        barrier();
+    }
+#endif
+    const float mx = sred[0];
+
+    float lsum = 0.0;
+    for (int j = int(tid); j < P_W; j += 256) lsum += exp(float(x[base + j]) - mx);
+#if SOFTMAX_SUBGROUP
+    lsum = subgroupAdd(lsum);
+    if (gl_SubgroupInvocationID == 0) sred[gl_SubgroupID] = lsum;
+    barrier();
+    if (gl_SubgroupID == 0) {
+        float v = gl_SubgroupInvocationID < gl_NumSubgroups ? sred[gl_SubgroupInvocationID] : 0.0;
+        v = subgroupAdd(v);
+        if (gl_SubgroupInvocationID == 0) sred[0] = v;
+    }
+    barrier();
+#else
+    sred[tid] = lsum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) sred[tid] += sred[tid + s];
+        barrier();
+    }
+#endif
+    const float inv = 1.0 / sred[0];
+
+    for (int j = int(tid); j < P_W; j += 256) y[P_YOFF + row * P_W + j] = ST(exp(float(x[base + j]) - mx) * inv);
+}

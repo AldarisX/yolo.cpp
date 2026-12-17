@@ -1,0 +1,94 @@
+// maxpool_chain.comp - fuse a chain of same-shape stride-1 max-pools.
+//
+// SPPF lowers as three 5x5 max-pools (pad=2), with every intermediate also consumed by a channel
+// Concat. Running the same chain inside one workgroup lets the intermediate planes stay in shared
+// memory: the three global writes remain, but the two intermediate global reads and two
+// dependency points disappear. One workgroup owns one channel plane.
+//
+// The backend only selects this path for odd kernels with stride 1, pad == kernel/2, and a plane
+// small enough to hold two shared-memory copies.
+#version 460
+#if USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define ST float16_t
+#else
+#define ST float
+#endif
+
+#ifndef CHAIN_THREADS
+#define CHAIN_THREADS 256
+#endif
+
+layout(local_size_x = CHAIN_THREADS) in;
+layout(push_constant, std430) uniform PC { int v[32]; } pc;
+
+layout(binding = 0, std430) readonly buffer SX { ST x[]; };
+layout(binding = 1, std430) writeonly buffer SY0 { ST y0[]; };
+layout(binding = 2, std430) writeonly buffer SY1 { ST y1[]; };
+layout(binding = 3, std430) writeonly buffer SY2 { ST y2[]; };
+layout(binding = 4, std430) writeonly buffer SY3 { ST y3[]; };
+
+#define P_IH    pc.v[0]
+#define P_IW    pc.v[1]
+#define P_OH    pc.v[2]
+#define P_OW    pc.v[3]
+#define P_K     pc.v[4]
+#define P_S     pc.v[5]
+#define P_P     pc.v[6]
+#define P_XOFF  pc.v[7]
+#define P_COUNT pc.v[8]
+#define P_Y0    pc.v[9]
+#define P_Y1    pc.v[10]
+#define P_Y2    pc.v[11]
+#define P_Y3    pc.v[12]
+
+const uint MAX_PLANE = 1024u;
+shared ST plane0[MAX_PLANE];
+shared ST plane1[MAX_PLANE];
+
+void store(uint out_index, int offset, ST value) {
+    if (out_index == 0u) y0[offset] = value;
+    else if (out_index == 1u) y1[offset] = value;
+    else if (out_index == 2u) y2[offset] = value;
+    else y3[offset] = value;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint c = gl_WorkGroupID.x;
+    const uint in_plane = uint(P_IH * P_IW);
+    const uint out_plane = uint(P_OH * P_OW);
+    const uint plane_base = uint(P_XOFF) + c * in_plane;
+
+    for (uint i = tid; i < in_plane; i += gl_WorkGroupSize.x)
+        plane0[i] = x[plane_base + i];
+    barrier();
+
+    uint src = 0u;
+    for (int r = 0; r < P_COUNT; r++) {
+        for (uint i = tid; i < out_plane; i += gl_WorkGroupSize.x) {
+            const int oy = int(i / uint(P_OW));
+            const int ox = int(i - uint(oy) * uint(P_OW));
+            const int cy = oy * P_S;
+            const int cx = ox * P_S;
+            float mx = -3.402823466e38;
+            for (int ky = -P_P; ky <= P_P; ky++) {
+                const int iy = cy + ky;
+                if (iy < 0 || iy >= P_IH) continue;
+                const int row = iy * P_IW;
+                for (int kx = -P_P; kx <= P_P; kx++) {
+                    const int ix = cx + kx;
+                    if (ix < 0 || ix >= P_IW) continue;
+                    mx = max(mx, float(src == 0u ? plane0[row + ix] : plane1[row + ix]));
+                }
+            }
+            const int offsets[4] = { P_Y0, P_Y1, P_Y2, P_Y3 };
+            store(uint(r), offsets[r] + int(c * out_plane + i), ST(mx));
+            if (src == 0u) plane1[i] = ST(mx);
+            else plane0[i] = ST(mx);
+        }
+        barrier();
+        src ^= 1u;
+    }
+}

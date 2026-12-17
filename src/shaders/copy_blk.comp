@@ -1,0 +1,34 @@
+// copy_blk.comp - strided copy on one axis, used by Concat (axis=1) and Split (any axis).
+//   outer x axis x inner, with independent strides for the source and the destination.
+// v: 0 outer 1 axis 2 inner 3 xoff 4 yoff 5 src_axis_stride 6 dst_axis_stride
+//    7 src_outer_stride 8 dst_outer_stride 9 total
+#version 460
+#if USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define ST float16_t
+#else
+#define ST float
+#endif
+
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC { int v[32]; } pc;
+
+layout(binding = 0, std430) readonly buffer SX { ST x[]; };
+layout(binding = 1, std430) writeonly buffer SY { ST y[]; };
+
+void main() {
+    const int axis = pc.v[1], inner = pc.v[2];
+    const int xoff = pc.v[3], yoff = pc.v[4];
+    const int sas = pc.v[5], das = pc.v[6], sos = pc.v[7], dos = pc.v[8];
+    const int total = pc.v[9];
+
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint stride = gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+    for (int t = int(gid); t < total; t += int(stride)) {
+        const int i = t % inner;
+        const int j = (t / inner) % axis;
+        const int o = t / (inner * axis);  // outer = pc.v[0] is implied by `total`
+        y[yoff + o * dos + j * das + i] = x[xoff + o * sos + j * sas + i];
+    }
+}

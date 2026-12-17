@@ -1,0 +1,337 @@
+// conv_gemm_simt.comp - implicit-GEMM convolution, plain SIMT (no cooperative matrix).
+// Used for fp32 storage (cooperative matrix only advertises f16 inputs here) and as the
+// fallback when YOLO_VK_COOPMAT=0.
+//
+// One workgroup computes a 64xTN tile of Y[OC][M]. CONV_THREADS and TN are compiled
+// per target: discrete GPUs use 64x64/256 threads, integrated GPUs use 64x64/128 for wide
+// layers and 64x32/64 for narrow layers. Each thread holds a 4 x (TN / (THREADS/16))
+// register block; A/B k-slices live in shared memory.
+// Both staging passes read four elements at a time through an aligned vec4 / f16vec4 view:
+//   * B: the weight address P_WOFF + kk*P_OC + (n0 + 4j) is 4-element aligned for every layer
+//     (P_OC and n0 are multiples of 4), so it is a plain aligned load.
+//   * A: the four neighbouring output positions are contiguous in the input whenever they stay
+//     inside one output row and the convolution does not skip columns (stride 1). Aligned fp16
+//     quads need one vector load; unaligned quads need two loads plus a branchless shift. The
+//     bounds tests collapse from four to one per quad.
+// Measured on the RTX 5070: the two staging passes were 72% of the frame with scalar loads
+// (A 3.29 ms + B 2.67 ms of 8.29 ms) and are ~2.0 ms of 4.26 ms afterwards. This shape is a
+// measured optimum - wider or smaller tiles, and driving the register block from
+// specialization constants, were all slower (see README).
+//
+// The output-position -> (row, col) decomposition depends only on the tile, not on k, so it
+// is hoisted into shared memory once per workgroup. Without that the inner gather did two
+// integer divisions per element per k-step, which dominated everything else.
+//
+//   Y[OC][M] = Wt[K][OC]^T * A[K][M]
+#version 460
+#if USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define ST float16_t
+#define V4 f16vec4
+#else
+#define ST float
+#define V4 vec4
+#endif
+
+#ifndef USE_FP16_SHARED
+#define USE_FP16_SHARED USE_FP16
+#endif
+
+#if USE_FP16_SHARED
+#define SH ST
+#else
+#define SH float
+#endif
+
+#ifndef USE_F16_ACC
+#define USE_F16_ACC 0
+#endif
+#if USE_F16_ACC && !USE_FP16
+#error "USE_F16_ACC requires fp16 storage"
+#endif
+
+// Attribution switches: replace one staging pass with a constant (results are wrong on
+// purpose, only the timing is meaningful). Driven by YOLO_VK_EXP=1|2.
+#ifndef CONV_NOGATHER
+#define CONV_NOGATHER 0
+#endif
+#ifndef CONV_NOBSTAGE
+#define CONV_NOBSTAGE 0
+#endif
+
+#ifndef CONV_TILE_M
+#define CONV_TILE_M 64
+#endif
+#ifndef CONV_TILE_N
+#define CONV_TILE_N 64
+#endif
+#ifndef CONV_THREADS
+#define CONV_THREADS 256
+#endif
+#ifndef CONV_DIRECT_A
+#define CONV_DIRECT_A 0
+#endif
+#ifndef CONV_VEC_STORE
+#define CONV_VEC_STORE 0
+#endif
+
+#ifndef CONV_BK
+#define CONV_BK 16
+#endif
+
+const int TM = CONV_TILE_M;
+const int TN = CONV_TILE_N;
+const int BK = CONV_BK;
+const int QX = TM / 4;
+const int QY = CONV_THREADS / QX;
+const int RN = TN / QY;
+
+layout(local_size_x = CONV_THREADS) in;
+
+layout(push_constant, std430) uniform PC { int v[32]; } pc;
+
+layout(binding = 0, std430) readonly buffer SX { V4 x4[]; };  // 4-element aligned view of the input
+layout(binding = 1, std430) readonly buffer SW { V4 w4[]; };  // [K][OC], 4-element aligned
+layout(binding = 2, std430) readonly buffer SK { uvec2 kof[]; }; // (plane, ky | kx << 16)
+layout(binding = 3, std430) readonly buffer SB { ST b[]; };
+#if CONV_VEC_STORE
+layout(binding = 4, std430) writeonly buffer SY { V4 y4[]; };
+#else
+layout(binding = 4, std430) writeonly buffer SY { ST y[]; };
+#endif
+layout(binding = 5, std430) readonly buffer SR { ST r[]; };  // optional residual epilogue
+
+#define P_IH    pc.v[0]
+#define P_IW    pc.v[1]
+#define P_OW    pc.v[2]
+#define P_OC    pc.v[3]
+#define P_K     pc.v[4]
+#define P_TX    pc.v[5]
+#define P_TY    pc.v[6]
+#define P_M     pc.v[7]
+#define P_ACT   pc.v[8]
+#define P_XOFF  pc.v[9]
+#define P_WOFF  pc.v[10]
+#define P_YOFF  pc.v[11]
+#define P_BOFF  pc.v[12]
+#define P_SH    pc.v[14]
+#define P_SW    pc.v[15]
+#define P_PH    pc.v[16]
+#define P_PW    pc.v[17]
+#define P_ROFF  pc.v[18]
+
+shared V4 sA[BK][TM / 4]; // four positions / channels per entry
+shared V4 sB[BK][TN / 4];
+shared int sRy[TM];        // per-position row offset: oy*sh - ph
+shared int sRx[TM];        // per-position col offset: ox*sw - pw
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint tile = gl_WorkGroupID.x;
+    const uint tx = tile % uint(P_TX);
+    const uint ty = tile / uint(P_TX);
+    if (ty >= uint(P_TY)) return;
+
+    const int m0 = int(tx) * TM;
+    const int n0 = int(ty) * TN;
+    const int qx = int(tid % uint(QX)); // threads across the position axis
+    const int qy = int(tid / uint(QX)); // threads across the channel axis
+    const int p_lo = qx * 4;         // this thread's 4 positions
+    const int n_lo = qy * RN;        // this thread's channels
+
+    // position decomposition is only needed by the generic spatial gather.
+#if !CONV_DIRECT_A
+    if (int(tid) < TM) {
+        const int mm = min(m0 + int(tid), max(P_M - 1, 0));
+        const int oy = mm / P_OW;
+        const int ox = mm - oy * P_OW;
+        sRy[tid] = oy * P_SH - P_PH;
+        sRx[tid] = ox * P_SW - P_PW;
+    }
+    barrier();
+#endif
+
+#if USE_F16_ACC
+    f16vec2 acc01[RN];
+    f16vec2 acc23[RN];
+    for (int j = 0; j < RN; j++) {
+        acc01[j] = f16vec2(0.0);
+        acc23[j] = f16vec2(0.0);
+    }
+#else
+    float acc[4][RN];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < RN; j++) acc[i][j] = 0.0;
+#endif
+
+    for (int k0 = 0; k0 < P_K; k0 += BK) {
+        // A: [k][p], four positions per thread, stored as one vec4 in shared.
+        {
+            for (int qk = qy; qk < BK; qk += QY) {
+                const int kk = k0 + qk;
+                V4 av = V4(0.0);
+#if CONV_DIRECT_A
+                if (m0 + p_lo < P_M && kk < P_K)
+                    av = x4[(P_XOFF + kk * P_M + m0 + p_lo) >> 2];
+#elif CONV_NOGATHER
+                av = V4(0.5);
+#else
+                const bool live = (m0 + p_lo < P_M) && (kk < P_K);
+                if (live) {
+                    const uvec2 kp = kof[kk];
+                    const int plane = int(kp.x);
+                    const bool up2 = (kp.y & 0x80000000u) != 0;
+                    const int ky = int(kp.y & 0x7fffu);
+                    const int kx = int((kp.y >> 16) & 0x7fffu);
+                    const int iy = sRy[p_lo] + ky;
+                    const int ix = sRx[p_lo] + kx;
+                    const bool contig = sRy[p_lo + 3] == sRy[p_lo] && sRx[p_lo + 3] == sRx[p_lo] + 3;
+                    const bool inside = iy >= 0 && iy < P_IH && ix >= 0 && (ix + 3) < P_IW;
+                    if (!up2 && contig && inside) {
+                        const int base = P_XOFF + plane + iy * P_IW + ix;
+                        const V4 a = x4[base >> 2];
+                        const int r = base & 3;
+#if USE_FP16
+                        if (r == 0) {
+                            av = a;
+                        } else {
+                            const V4 b = x4[(base >> 2) + 1];
+                            const V4 t1 = V4(a.y, a.z, a.w, b.x);
+                            const V4 t2 = V4(a.z, a.w, b.x, b.y);
+                            const V4 t3 = V4(a.w, b.x, b.y, b.z);
+                            av = (r == 1) ? t1 : ((r == 2) ? t2 : t3);
+                        }
+#else
+                        const V4 b = x4[(base >> 2) + 1];
+                        const V4 t1 = V4(a.y, a.z, a.w, b.x);
+                        const V4 t2 = V4(a.z, a.w, b.x, b.y);
+                        const V4 t3 = V4(a.w, b.x, b.y, b.z);
+                        av = (r == 0) ? a : ((r == 1) ? t1 : ((r == 2) ? t2 : t3));
+#endif
+                    } else if (up2 && contig && inside) {
+                        const int source_w = max(P_IW >> 1, 1);
+                        const int e = P_XOFF + plane + (iy >> 1) * source_w + (ix >> 1);
+                        const ST v0 = x4[e >> 2][e & 3];
+                        const ST v1 = x4[(e + 1) >> 2][(e + 1) & 3];
+                        if ((ix & 1) == 0) {
+                            av = V4(v0, v0, v1, v1);
+                        } else {
+                            const ST v2 = x4[(e + 2) >> 2][(e + 2) & 3];
+                            av = V4(v0, v1, v1, v2);
+                        }
+                    } else {
+                        const int source_w = up2 ? max(P_IW >> 1, 1) : P_IW;
+                        for (int q = 0; q < 4; q++) {
+                            const int ppq = p_lo + q;
+                            const int oyq = sRy[ppq] + ky;
+                            const int oxq = sRx[ppq] + kx;
+                            if (oyq >= 0 && oyq < P_IH && oxq >= 0 && oxq < P_IW) {
+                                const int iyq = up2 ? (oyq >> 1) : oyq;
+                                const int ixq = up2 ? (oxq >> 1) : oxq;
+                                const int e = P_XOFF + plane + iyq * source_w + ixq;
+                                av[q] = x4[e >> 2][e & 3];
+                            }
+                        }
+                    }
+                }
+#endif
+                sA[qk][p_lo >> 2] = av;
+            }
+        }
+        // B: [k][n]. Distinct threads cover the complete TN/4 channel-vector row;
+        // thread rows then stride over BK, independent of the A tile mapping.
+        {
+            const int bc = TN / 4;
+            const int b_col = int(tid % uint(bc));
+            const int b_row = int(tid / uint(bc));
+            const int b_step = CONV_THREADS / bc;
+            for (int qk = b_row; qk < BK; qk += b_step) {
+                const int kk = k0 + qk;
+                const int nn = b_col * 4;
+                V4 bv = V4(0.0);
+#if CONV_NOBSTAGE
+                bv = V4(0.25);
+#else
+                if (kk < P_K) bv = w4[(P_WOFF + kk * P_OC + n0 + nn) >> 2];
+#endif
+                sB[qk][nn >> 2] = bv;
+            }
+        }        barrier();
+
+        for (int k = 0; k < BK; k++) {
+            const V4 a4 = sA[k][p_lo >> 2];
+#if USE_F16_ACC
+            const f16vec2 a01 = f16vec2(a4.x, a4.y);
+            const f16vec2 a23 = f16vec2(a4.z, a4.w);
+#endif
+            for (int c4 = 0; c4 < RN / 4; c4++) {
+                const V4 b4 = sB[k][(n_lo >> 2) + c4];
+#if USE_F16_ACC
+                for (int jj = 0; jj < 4; jj++) {
+                    const int j = c4 * 4 + jj;
+                    const f16vec2 bj = f16vec2(b4[jj]);
+                    acc01[j] = a01 * bj + acc01[j];
+                    acc23[j] = a23 * bj + acc23[j];
+                }
+#else
+                const float a0 = float(a4.x), a1 = float(a4.y);
+                const float a2 = float(a4.z), a3 = float(a4.w);
+                const float b0 = float(b4.x), b1 = float(b4.y);
+                const float b2 = float(b4.z), b3 = float(b4.w);
+                const int j0 = c4 * 4;
+                acc[0][j0 + 0] += a0 * b0; acc[0][j0 + 1] += a0 * b1; acc[0][j0 + 2] += a0 * b2; acc[0][j0 + 3] += a0 * b3;
+                acc[1][j0 + 0] += a1 * b0; acc[1][j0 + 1] += a1 * b1; acc[1][j0 + 2] += a1 * b2; acc[1][j0 + 3] += a1 * b3;
+                acc[2][j0 + 0] += a2 * b0; acc[2][j0 + 1] += a2 * b1; acc[2][j0 + 2] += a2 * b2; acc[2][j0 + 3] += a2 * b3;
+                acc[3][j0 + 0] += a3 * b0; acc[3][j0 + 1] += a3 * b1; acc[3][j0 + 2] += a3 * b2; acc[3][j0 + 3] += a3 * b3;
+#endif
+            }
+        }        barrier();
+    }
+
+    for (int j = 0; j < RN; j++) {
+        const int oc = n0 + n_lo + j;
+        if (oc >= P_OC) continue;
+        const float bv = float(b[P_BOFF + oc]);
+#if USE_F16_ACC
+        const float av0 = float(acc01[j].x);
+        const float av1 = float(acc01[j].y);
+        const float av2 = float(acc23[j].x);
+        const float av3 = float(acc23[j].y);
+        float vv[4] = { av0, av1, av2, av3 };
+#endif
+#if CONV_VEC_STORE
+        float vvout[4] = { 0.0, 0.0, 0.0, 0.0 };
+        const int mbase = m0 + p_lo;
+        for (int i = 0; i < 4; i++) {
+#if USE_F16_ACC
+            float v = vv[i] + bv;
+#else
+            float v = acc[i][j] + bv;
+#endif
+            if (P_ACT != 0) v = v / (1.0 + exp(-v));
+            if (P_ROFF >= 0) v = float(ST(v)) + float(r[P_ROFF + oc * P_M + mbase + i]);
+            vvout[i] = v;
+        }
+        const int yi = (P_YOFF + oc * P_M + mbase) >> 2;
+        if (mbase + 3 < P_M)
+            y4[yi] = V4(vvout[0], vvout[1], vvout[2], vvout[3]);
+        else
+            for (int i = 0; i < 4; i++)
+                if (mbase + i < P_M) y4[yi][i] = ST(vvout[i]);
+#else
+        for (int i = 0; i < 4; i++) {
+            const int m = m0 + p_lo + i;
+            if (m >= P_M) continue;
+#if USE_F16_ACC
+            float v = vv[i] + bv;
+#else
+            float v = acc[i][j] + bv;
+#endif
+            if (P_ACT != 0) v = v / (1.0 + exp(-v));
+            if (P_ROFF >= 0) v = float(ST(v)) + float(r[P_ROFF + oc * P_M + m]);
+            y[P_YOFF + oc * P_M + m] = ST(v);
+        }
+#endif
+    }
+}

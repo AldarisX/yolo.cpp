@@ -1,0 +1,32 @@
+// transpose.comp - 4D permute with explicit strides.
+// v: 0..3 dst dims (n,c,h,w)  4..7 dst strides  8..11 src strides  12 xoff 13 yoff 14 total(=dst elems)
+#version 460
+#if USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define ST float16_t
+#else
+#define ST float
+#endif
+
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC { int v[32]; } pc;
+
+layout(binding = 0, std430) readonly buffer SX { ST x[]; };
+layout(binding = 1, std430) writeonly buffer SY { ST y[]; };
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint stride = gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+    for (uint i = gid; i < uint(pc.v[14]); i += stride) {
+        int t = int(i);
+        const int w = t % pc.v[3];
+        t /= pc.v[3];
+        const int h = t % pc.v[2];
+        t /= pc.v[2];
+        const int c = t % pc.v[1];
+        const int n = t / pc.v[1];
+        const int src = pc.v[12] + n * pc.v[8] + c * pc.v[9] + h * pc.v[10] + w * pc.v[11];
+        y[pc.v[13] + int(i)] = x[src];
+    }
+}

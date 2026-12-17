@@ -1,0 +1,91 @@
+// matmul.comp - tiled batched matmul, C[b] = A[b] (MxK) * B[b] (KxN), row-major.
+// v: 0 M 1 N 2 K 3 aoff 4 boff 5 coff
+//
+// MATMUL_TILE=16 gives one output per thread. MATMUL_TILE=32 keeps the same 256-thread
+// workgroup but computes a 32x32 tile, i.e. four outputs per thread and 4x fewer groups.
+#version 460
+#if USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define ST float16_t
+#else
+#define ST float
+#endif
+
+#ifndef MATMUL_TILE
+#define MATMUL_TILE 16
+#endif
+#ifndef MATMUL_F16_SHARED
+#define MATMUL_F16_SHARED 0
+#endif
+#if USE_FP16 && MATMUL_F16_SHARED
+#define SH float16_t
+#else
+#define SH float
+#endif
+const int TILE = MATMUL_TILE;
+const int R = TILE / 16;
+
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC { int v[32]; } pc;
+
+layout(binding = 0, std430) readonly buffer SA { ST a[]; };
+layout(binding = 1, std430) readonly buffer SB { ST b[]; };
+layout(binding = 2, std430) writeonly buffer SC { ST c[]; };
+
+shared SH sA[TILE * 16];  // [m][k]
+shared SH sB[16 * TILE];  // [k][n]
+
+#define P_M pc.v[0]
+#define P_N pc.v[1]
+#define P_K pc.v[2]
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int n0 = int(gl_WorkGroupID.x) * TILE;
+    const int m0 = int(gl_WorkGroupID.y) * TILE;
+    const int batch = int(gl_WorkGroupID.z);
+    const int aoff = pc.v[3] + batch * P_M * P_K;
+    const int boff = pc.v[4] + batch * P_K * P_N;
+    const int coff = pc.v[5] + batch * P_M * P_N;
+
+    const int tx = int(tid & 15u);
+    const int ty = int(tid >> 4);
+
+    float acc[R][R];
+    for (int i = 0; i < R; i++)
+        for (int j = 0; j < R; j++) acc[i][j] = 0.0;
+
+    for (int k0 = 0; k0 < P_K; k0 += 16) {
+        // A: TILE rows x 16 k columns.
+        for (int q = int(tid); q < TILE * 16; q += 256) {
+            const int r = q >> 4, cc = q & 15;
+            const int mm = m0 + r, kk = k0 + cc;
+            sA[q] = SH((mm < P_M && kk < P_K) ? float(a[aoff + mm * P_K + kk]) : 0.0);
+        }
+        // B: 16 k rows x TILE columns.
+        for (int q = int(tid); q < 16 * TILE; q += 256) {
+            const int r = q / TILE, cc = q - r * TILE;
+            const int kk = k0 + r, nn = n0 + cc;
+            sB[q] = SH((kk < P_K && nn < P_N) ? float(b[boff + kk * P_N + nn]) : 0.0);
+        }
+        barrier();
+        for (int k = 0; k < 16; k++) {
+            for (int i = 0; i < R; i++) {
+                const float av = float(sA[(ty + i * 16) * 16 + k]);
+                for (int j = 0; j < R; j++)
+                    acc[i][j] += av * float(sB[k * TILE + tx + j * 16]);
+            }
+        }
+        barrier();
+    }
+
+    for (int i = 0; i < R; i++) {
+        const int m = m0 + ty + i * 16;
+        if (m >= P_M) continue;
+        for (int j = 0; j < R; j++) {
+            const int n = n0 + tx + j * 16;
+            if (n < P_N) c[coff + m * P_N + n] = ST(acc[i][j]);
+        }
+    }
+}

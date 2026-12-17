@@ -1,0 +1,175 @@
+// conv_gemm_cm.comp - implicit-GEMM convolution with VK_KHR_cooperative_matrix.
+//
+// Shape follows llama.cpp's KHR CM1 convolution path:
+//   * workgroup: 64 output channels x 128 positions, 256 threads;
+//   * each 32-lane subgroup owns a 32x32 region made from 2x2 16x16 fragments;
+//   * weights[64][16] and input[16][128] are staged once per K slice;
+//   * the accumulator is staged through shared memory for coalesced output.
+//
+// The subgroup width is assumed to be 32 lanes. The backend only enables this
+// path on devices whose subgroup size is 32 or that can force that width through
+// the standard VK_EXT_subgroup_size_control extension.
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#define ACC float16_t
+#define CSH float16_t
+
+
+#ifndef CONV_CM_OC
+#define CONV_CM_OC 64
+#endif
+#ifndef CONV_CM_PQ
+#define CONV_CM_PQ 128
+#endif
+#ifndef CONV_CM_WM
+#define CONV_CM_WM 32
+#endif
+#ifndef CONV_CM_WN
+#define CONV_CM_WN 32
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint BK  = 16;
+const uint BOC = CONV_CM_OC;
+const uint BPQ = CONV_CM_PQ;
+const uint WM  = CONV_CM_WM;
+const uint WN  = CONV_CM_WN;
+const uint WSTR = BK + 8;
+const uint XSTR = BPQ + 8;
+const uint CSTR = BPQ + 8;
+const uint CMS_R = WM / 16;
+const uint CMS_C = WN / 16;
+const uint WARPS_M = BOC / WM;
+const uint WARPS_N = BPQ / WN;
+
+layout(push_constant, std430) uniform PC { int v[32]; } pc;
+
+layout(binding = 0, std430) readonly buffer SX { float16_t x[]; };
+layout(binding = 1, std430) readonly buffer SW { float16_t w[]; }; // [K][OC] per group
+layout(binding = 2, std430) readonly buffer SK { uvec2 kof[]; };   // (plane, ky | kx << 16)
+layout(binding = 3, std430) readonly buffer SB { float16_t b[]; };
+layout(binding = 4, std430) writeonly buffer SY { float16_t y[]; };
+
+#define P_IH    pc.v[0]
+#define P_IW    pc.v[1]
+#define P_OW    pc.v[2]
+#define P_OC    pc.v[3]
+#define P_K     pc.v[4]
+#define P_M     pc.v[5]
+#define P_ACT   pc.v[6]
+#define P_XOFF  pc.v[7]
+#define P_WOFF  pc.v[8]
+#define P_YOFF  pc.v[9]
+#define P_BOFF  pc.v[10]
+#define P_SH    pc.v[11]
+#define P_SW    pc.v[12]
+#define P_PH    pc.v[13]
+#define P_PW    pc.v[14]
+
+shared float16_t sW[BOC * WSTR];
+shared float16_t sX[BK * XSTR];
+shared CSH       sC[BOC * CSTR];
+shared int       sRy[BPQ];
+shared int       sRx[BPQ];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint m0 = gl_WorkGroupID.x * BPQ;
+    const uint n0 = gl_WorkGroupID.y * BOC;
+    const uint sid = gl_SubgroupID;
+    const uint warp_r = sid / WARPS_N;
+    const uint warp_c = sid % WARPS_N;
+
+    if (tid < BPQ) {
+        const uint m = min(m0 + tid, max(P_M - 1, 0));
+        const uint oy = m / uint(P_OW);
+        const uint ox = m - oy * uint(P_OW);
+        sRy[tid] = int(oy) * P_SH - P_PH;
+        sRx[tid] = int(ox) * P_SW - P_PW;
+    }
+    barrier();
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sums[CMS_R * CMS_C];
+    for (uint i = 0; i < CMS_R * CMS_C; i++)
+        sums[i] = coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (int kb = 0; kb < P_K; kb += int(BK)) {
+        const uint oc = tid % BOC;
+        const uint gn = n0 + oc;
+        const uint a_k_lane = tid / BOC;
+        const uint a_k_step = gl_WorkGroupSize.x / BOC;
+        for (uint kk = a_k_lane; kk < BK; kk += a_k_step) {
+            const int k = kb + int(kk);
+            float val = 0.0;
+            if (gn < uint(P_OC) && k < P_K)
+                val = float(w[P_WOFF + k * P_OC + int(gn)]);
+            sW[oc * WSTR + kk] = float16_t(val);
+        }
+
+        const uint p = tid % BPQ;
+        const uint gm = m0 + p;
+        const uint b_k_lane = tid / BPQ;
+        const uint b_k_step = gl_WorkGroupSize.x / BPQ;
+        for (uint kk = b_k_lane; kk < BK; kk += b_k_step) {
+            const int k = kb + int(kk);
+            float val = 0.0;
+            if (gm < uint(P_M) && k < P_K) {
+                const uvec2 kp = kof[k];
+                const int plane = int(kp.x);
+                const int ky = int(kp.y & 0xffffu);
+                const int kx = int(kp.y >> 16);
+                const int iy = sRy[p] + ky;
+                const int ix = sRx[p] + kx;
+                if (iy >= 0 && iy < P_IH && ix >= 0 && ix < P_IW)
+                    val = float(x[P_XOFF + plane + iy * P_IW + ix]);
+            }
+            sX[kk * XSTR + p] = float16_t(val);
+        }
+        barrier();
+
+        if (warp_r < WARPS_M && warp_c < WARPS_N) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> frag_a[CMS_R];
+            for (uint r = 0; r < CMS_R; r++) {
+                const uint off = (warp_r * WM + r * 16) * WSTR;
+                coopMatLoad(frag_a[r], sW, off, WSTR, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            for (uint c = 0; c < CMS_C; c++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> frag_b;
+                const uint off = warp_c * WN + c * 16;
+                coopMatLoad(frag_b, sX, off, XSTR, gl_CooperativeMatrixLayoutRowMajor);
+                for (uint r = 0; r < CMS_R; r++)
+                    sums[c * CMS_R + r] = coopMatMulAdd(frag_a[r], frag_b, sums[c * CMS_R + r]);
+            }
+        }
+        barrier();
+    }
+
+    if (warp_r < WARPS_M && warp_c < WARPS_N) {
+        for (uint c = 0; c < CMS_C; c++) {
+            for (uint r = 0; r < CMS_R; r++) {
+                const uint off = (warp_r * WM + r * 16) * CSTR + warp_c * WN + c * 16;
+                coopMatStore(sums[c * CMS_R + r], sC, off, CSTR, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+    }
+    barrier();
+
+    const uint total = BOC * BPQ;
+    for (uint e = tid; e < total; e += gl_WorkGroupSize.x) {
+        const uint oc = e / BPQ;
+        const uint m = e - oc * BPQ;
+        const uint gm = m0 + m;
+        const uint gn = n0 + oc;
+        if (gm >= uint(P_M) || gn >= uint(P_OC)) continue;
+        float v = float(sC[oc * CSTR + m]) + float(b[P_BOFF + int(gn)]);
+        if (P_ACT != 0) v = v / (1.0 + exp(-v));
+        y[P_YOFF + int(gn) * P_M + int(gm)] = float16_t(v);
+    }
+}

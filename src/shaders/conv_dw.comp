@@ -1,0 +1,102 @@
+// conv_dw.comp - depthwise convolution (groups == in.c == out.c).
+// v: 0 IH 1 IW 2 OH 3 OW 4 C 5 kh 6 kw 7 sh 8 sw 9 ph 10 pw 11 act
+//    12 xoff 13 woff 14 yoff 15 boff 16 total
+#version 460
+#if USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define ST float16_t
+#define V4 f16vec4
+#else
+#define ST float
+#define V4 vec4
+#endif
+
+#ifndef DW_VEC4
+#define DW_VEC4 0
+#endif
+
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC { int v[32]; } pc;
+
+layout(binding = 0, std430) readonly buffer SX { ST x[]; };
+layout(binding = 1, std430) readonly buffer SW { ST w[]; };  // [C][kh][kw]
+layout(binding = 2, std430) readonly buffer SB { ST b[]; };
+#if DW_VEC4
+layout(binding = 3, std430) writeonly buffer SY { V4 y4[]; };
+#else
+layout(binding = 3, std430) writeonly buffer SY { ST y[]; };
+#endif
+
+#define P_IH   pc.v[0]
+#define P_IW   pc.v[1]
+#define P_OH   pc.v[2]
+#define P_OW   pc.v[3]
+#define P_C    pc.v[4]
+#define P_KH   pc.v[5]
+#define P_KW   pc.v[6]
+#define P_SH   pc.v[7]
+#define P_SW   pc.v[8]
+#define P_PH   pc.v[9]
+#define P_PW   pc.v[10]
+#define P_ACT  pc.v[11]
+#define P_XOFF pc.v[12]
+#define P_WOFF pc.v[13]
+#define P_YOFF pc.v[14]
+#define P_BOFF pc.v[15]
+#define P_TOT  pc.v[16]
+
+void main() {
+    const uint gstride = gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+#if DW_VEC4
+    const int cols = P_OW / 4;
+    for (int vi = int(gl_GlobalInvocationID.x); vi < P_TOT / 4; vi += int(gstride)) {
+        const int ow0 = (vi % cols) * 4;
+        const int row = vi / cols;
+        const int oh = row % P_OH;
+        const int c = row / P_OH;
+        vec4 acc = vec4(0.0);
+        for (int ky = 0; ky < P_KH; ky++) {
+            const int iy = oh * P_SH - P_PH + ky;
+            if (iy < 0 || iy >= P_IH) continue;
+            for (int kx = 0; kx < P_KW; kx++) {
+                const int ix0 = ow0 * P_SW - P_PW + kx;
+                const int ibase = P_XOFF + (c * P_IH + iy) * P_IW;
+                const float wv = float(w[P_WOFF + (c * P_KH + ky) * P_KW + kx]);
+                if (P_SW == 1 && ix0 >= 0 && ix0 + 3 < P_IW) {
+                    acc += vec4(float(x[ibase + ix0]), float(x[ibase + ix0 + 1]),
+                                float(x[ibase + ix0 + 2]), float(x[ibase + ix0 + 3])) * wv;
+                } else {
+                    for (int q = 0; q < 4; q++) {
+                        const int ix = (ow0 + q) * P_SW - P_PW + kx;
+                        if (ix >= 0 && ix < P_IW) acc[q] += float(x[ibase + ix]) * wv;
+                    }
+                }
+            }
+        }
+        acc += vec4(float(b[P_BOFF + c]));
+        if (P_ACT != 0) acc = acc / (vec4(1.0) + exp(-acc));
+        y4[(P_YOFF + vi * 4) >> 2] = V4(acc);
+    }
+#else
+    for (int idx = int(gl_GlobalInvocationID.x); idx < P_TOT; idx += int(gstride)) {
+        const int ow = idx % P_OW;
+        const int oh = (idx / P_OW) % P_OH;
+        const int c = idx / (P_OW * P_OH);
+        float acc = 0.0;
+        for (int ky = 0; ky < P_KH; ky++) {
+            const int iy = oh * P_SH - P_PH + ky;
+            if (iy < 0 || iy >= P_IH) continue;
+            for (int kx = 0; kx < P_KW; kx++) {
+                const int ix = ow * P_SW - P_PW + kx;
+                if (ix < 0 || ix >= P_IW) continue;
+                acc += float(x[P_XOFF + (c * P_IH + iy) * P_IW + ix]) *
+                       float(w[P_WOFF + (c * P_KH + ky) * P_KW + kx]);
+            }
+        }
+        acc += float(b[P_BOFF + c]);
+        if (P_ACT != 0) acc = acc / (1.0 + exp(-acc));
+        y[P_YOFF + idx] = ST(acc);
+    }
+#endif
+}

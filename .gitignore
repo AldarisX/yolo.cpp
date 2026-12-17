@@ -1,0 +1,13 @@
+build/
+build-hip*/
+build-onednn*/
+build-vk/
+build-cpu/
+models/
+*.obj
+*.exe
+*.dll
+*.spv
+__pycache__/
+.venv*/
+.vs/
