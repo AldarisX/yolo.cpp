@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=61", "wheel"]
+requires = ["setuptools>=61", "wheel", "setuptools-scm>=8"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "yolocpp"
-version = "1.0.0"
+dynamic = ["version"]
 description = "Python binding for the yolo.cpp inference engine (ultralytics-compatible API, zero runtime deps besides numpy)"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -16,3 +16,8 @@ include-package-data = true
 
 [tool.setuptools.package-data]
 yolocpp = ["yolocpp.dll"]
+
+[tool.setuptools_scm]
+root = ".."
+version_scheme = "guess-next-dev"
+local_scheme = "no-local-version"

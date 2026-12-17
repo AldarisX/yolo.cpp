@@ -17,10 +17,10 @@ for r in results:
 
 ## 安装环境
 
-Windows 预编译 wheel 由 GitHub Actions 为 Python 3.10、3.11、3.12、3.13 构建，包含 **CPU + Vulkan** 后端（不含 HIP）。每次更新 `main` 会自动刷新 GitHub Releases 中的 `latest`，推送 `v*` 标签时另建版本 Release。下载对应的 `win_amd64` wheel 后直接安装：
+Windows 预编译 wheel 由 GitHub Actions 为 Python 3.10、3.11、3.12、3.13 构建，包含 **CPU + Vulkan** 后端（不含 HIP）。版本号由 Git 标签决定（例如 `v0.0.1` 对应 `0.0.1`），`main` 上未打标签的构建使用下一个开发版本；每次更新 `main` 会刷新 GitHub Releases 中的 `latest`，推送 `v*` 标签时另建版本 Release。下载对应的 `win_amd64` wheel 后直接安装：
 
 ```powershell
-uv pip install --python .venv\Scripts\python.exe .\yolocpp-1.0.0-cp312-cp312-win_amd64.whl
+uv pip install --python .venv\Scripts\python.exe .\yolocpp-0.0.1-cp312-cp312-win_amd64.whl
 ```
 
 该 wheel 运行时需要系统提供 `vulkan-1.dll`（通常随显卡驱动安装）。开发环境推荐使用 uv：

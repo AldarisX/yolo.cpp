@@ -19,13 +19,18 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+from importlib.metadata import PackageNotFoundError, version as _package_version
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 import numpy as np
 
 __all__ = ["YOLO", "Results", "Boxes", "DeviceInfo", "list_devices"]
-__version__ = "1"
+
+try:
+    __version__ = _package_version("yolocpp")
+except PackageNotFoundError:
+    __version__ = "0+unknown"
 
 _DLL_ENV = "YOLO_CPP_DLL"
 _DLL_DIRS_ENV = "YOLO_CPP_DLL_DIRS"
