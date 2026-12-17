@@ -1,0 +1,84 @@
+// maxpool.comp - v: 0 IH 1 IW 2 OH 3 OW 4 C 5 k 6 s 7 p 8 xoff 9 yoff 10 total
+#version 460
+#if USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define ST float16_t
+#define V4 f16vec4
+#else
+#define ST float
+#define V4 vec4
+#endif
+
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC { int v[32]; } pc;
+
+layout(binding = 0, std430) readonly buffer SX { ST x[]; };
+#if MAXPOOL_VEC4
+layout(binding = 1, std430) writeonly buffer SY { V4 y4[]; };
+#else
+layout(binding = 1, std430) writeonly buffer SY { ST y[]; };
+#endif
+
+#define P_IH   pc.v[0]
+#define P_IW   pc.v[1]
+#define P_OH   pc.v[2]
+#define P_OW   pc.v[3]
+#define P_C    pc.v[4]
+#define P_K    pc.v[5]
+#define P_S    pc.v[6]
+#define P_P    pc.v[7]
+#define P_XOFF pc.v[8]
+#define P_YOFF pc.v[9]
+#define P_TOT  pc.v[10]
+
+void main() {
+    const uint gstride = gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+#if MAXPOOL_VEC4
+    const int cols = P_OW / 4;
+    for (int vi = int(gl_GlobalInvocationID.x); vi < P_TOT / 4; vi += int(gstride)) {
+        const int ow0 = (vi % cols) * 4;
+        const int row = vi / cols;
+        const int oh = row % P_OH;
+        const int c = row / P_OH;
+        const int base = P_XOFF + c * P_IH * P_IW;
+        vec4 mx = vec4(-3.4e38);
+        for (int ky = 0; ky < P_K; ky++) {
+            const int iy = oh * P_S - P_P + ky;
+            if (iy < 0 || iy >= P_IH) continue;
+            for (int kx = 0; kx < P_K; kx++) {
+                const int ix0 = ow0 * P_S - P_P + kx;
+                const int ibase = base + iy * P_IW;
+                if (P_S == 1 && ix0 >= 0 && ix0 + 3 < P_IW) {
+                    mx = max(mx, vec4(float(x[ibase + ix0]), float(x[ibase + ix0 + 1]),
+                                      float(x[ibase + ix0 + 2]), float(x[ibase + ix0 + 3])));
+                } else {
+                    for (int q = 0; q < 4; q++) {
+                        const int ix = (ow0 + q) * P_S - P_P + kx;
+                        if (ix >= 0 && ix < P_IW) mx[q] = max(mx[q], float(x[ibase + ix]));
+                    }
+                }
+            }
+        }
+        y4[(P_YOFF + vi * 4) >> 2] = V4(mx);
+    }
+#else
+    for (int idx = int(gl_GlobalInvocationID.x); idx < P_TOT; idx += int(gstride)) {
+        const int ow = idx % P_OW;
+        const int oh = (idx / P_OW) % P_OH;
+        const int c = idx / (P_OW * P_OH);
+        const int base = c * P_IH * P_IW;
+        float mx = -3.4e38;
+        for (int ky = 0; ky < P_K; ky++) {
+            const int iy = oh * P_S - P_P + ky;
+            if (iy < 0 || iy >= P_IH) continue;
+            for (int kx = 0; kx < P_K; kx++) {
+                const int ix = ow * P_S - P_P + kx;
+                if (ix < 0 || ix >= P_IW) continue;
+                mx = max(mx, float(x[P_XOFF + base + iy * P_IW + ix]));
+            }
+        }
+        y[P_YOFF + idx] = ST(mx);
+    }
+#endif
+}

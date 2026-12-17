@@ -1,0 +1,187 @@
+// conv_gemm_patch.comp - FP16 3x3 stride-1 padded convolution with a shared input halo.
+// One workgroup computes an 8x8 spatial tile by 64 output channels. Sixteen input
+// channels are loaded once as a 10x10 halo and reused by all nine taps.
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#define ST float16_t
+#define V4 f16vec4
+#ifndef CONV_PATCH_THREADS
+#define CONV_PATCH_THREADS 128
+#endif
+#ifndef CONV_PATCH_VEC_STORE
+#define CONV_PATCH_VEC_STORE 0
+#endif
+
+const int TM = 64;
+const int TN = 64;
+#ifndef CONV_PATCH_CHB
+#define CONV_PATCH_CHB 16
+#endif
+#ifndef CONV_PATCH_STRIDE
+#define CONV_PATCH_STRIDE 1
+#endif
+const int CHB = CONV_PATCH_CHB;
+const int STRIDE = CONV_PATCH_STRIDE;
+const int KS = 3;
+const int KHALO = (8 - 1) * STRIDE + 3;
+const int KHALO_STRIDE = KHALO + (STRIDE == 1 ? 2 : 3);
+const int QX = TM / 4;
+const int QY = CONV_PATCH_THREADS / QX;
+const int RN = TN / QY;
+const int WV = TN / 4;
+
+layout(local_size_x = CONV_PATCH_THREADS) in;
+layout(push_constant, std430) uniform PC { int v[32]; } pc;
+
+layout(binding = 0, std430) readonly buffer SX { ST x[]; };
+layout(binding = 1, std430) readonly buffer SW { V4 w4[]; };
+layout(binding = 2, std430) readonly buffer SK { uvec2 kof[]; };
+layout(binding = 3, std430) readonly buffer SB { ST b[]; };
+#if CONV_PATCH_VEC_STORE
+layout(binding = 4, std430) writeonly buffer SY { V4 y4[]; };
+#else
+layout(binding = 4, std430) writeonly buffer SY { ST y[]; };
+#endif
+layout(binding = 5, std430) readonly buffer SR { ST r[]; };
+
+#define P_IH    pc.v[0]
+#define P_IW    pc.v[1]
+#define P_OW    pc.v[2]
+#define P_OC    pc.v[3]
+#define P_K     pc.v[4]
+#define P_TX    pc.v[5]
+#define P_TY    pc.v[6]
+#define P_M     pc.v[7]
+#define P_ACT   pc.v[8]
+#define P_XOFF  pc.v[9]
+#define P_WOFF  pc.v[10]
+#define P_YOFF  pc.v[11]
+#define P_BOFF  pc.v[12]
+#define P_NT    pc.v[13]
+#define P_ROFF  pc.v[18]
+
+shared ST sPatch[CHB][KHALO][KHALO_STRIDE];
+shared V4 sW[KS * KS][CHB][WV];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int wg = int(gl_WorkGroupID.x);
+    const int spatial_tiles = P_TX * P_TY;
+    const int oc_tile = wg / spatial_tiles;
+    const int sp = wg - oc_tile * spatial_tiles;
+    if (oc_tile >= P_NT) return;
+    const int sy = sp / P_TX;
+    const int sx = sp - sy * P_TX;
+    const int n0 = oc_tile * TN;
+    const int p_lo = int(tid % uint(QX)) * 4;
+    const int n_lo = int(tid / uint(QX)) * RN;
+    const int py = p_lo >> 3;
+    const int px = p_lo & 7;
+    const int oy = sy * 8 + py;
+    const int ox = sx * 8 + px;
+    const int IC = P_K / 9;
+
+    f16vec2 acc01[RN];
+    f16vec2 acc23[RN];
+    for (int j = 0; j < RN; j++) {
+        acc01[j] = f16vec2(0.0);
+        acc23[j] = f16vec2(0.0);
+    }
+
+    for (int c0 = 0; c0 < IC; c0 += CHB) {
+        for (int q = int(tid); q < CHB * KHALO * KHALO; q += CONV_PATCH_THREADS) {
+            const int ci = q / (KHALO * KHALO);
+            const int rr = q - ci * (KHALO * KHALO);
+            const int yy = rr / KHALO;
+            const int xx = rr - yy * KHALO;
+            const int c = c0 + ci;
+            const int iy = sy * 8 * STRIDE - 1 + yy;
+            const int ix = sx * 8 * STRIDE - 1 + xx;
+            ST val = ST(0.0);
+            if (c < IC && iy >= 0 && iy < P_IH && ix >= 0 && ix < P_IW)
+                val = x[P_XOFF + c * P_IH * P_IW + iy * P_IW + ix];
+            sPatch[ci][yy][xx] = val;
+        }
+        for (int q = int(tid); q < KS * KS * CHB * WV; q += CONV_PATCH_THREADS) {
+            const int vv = q % WV;
+            const int t = q / WV;
+            const int ci = t % CHB;
+            const int tap = t / CHB;
+            const int c = c0 + ci;
+            const int oc = n0 + vv * 4;
+            V4 wv = V4(0.0);
+            if (c < IC && oc + 3 < P_OC) {
+                wv = w4[(P_WOFF + (c * 9 + tap) * P_OC + oc) >> 2];
+            } else if (c < IC) {
+                for (int i = 0; i < 4 && oc + i < P_OC; i++) {
+                    const int e = P_WOFF + (c * 9 + tap) * P_OC + oc + i;
+                    wv[i] = w4[e >> 2][e & 3];
+                }
+            }
+            sW[tap][ci][vv] = wv;
+        }
+        barrier();
+
+        for (int ci = 0; ci < CHB; ci++) {
+            for (int tap = 0; tap < KS * KS; tap++) {
+                const int ky = tap / KS;
+                const int kx = tap - ky * KS;
+                const V4 a4 = V4(sPatch[ci][py * STRIDE + ky][px * STRIDE + kx + 0 * STRIDE],
+                                 sPatch[ci][py * STRIDE + ky][px * STRIDE + kx + 1 * STRIDE],
+                                 sPatch[ci][py * STRIDE + ky][px * STRIDE + kx + 2 * STRIDE],
+                                 sPatch[ci][py * STRIDE + ky][px * STRIDE + kx + 3 * STRIDE]);
+                const f16vec2 a01 = f16vec2(a4.x, a4.y);
+                const f16vec2 a23 = f16vec2(a4.z, a4.w);
+                for (int c4 = 0; c4 < RN / 4; c4++) {
+                    const V4 b4 = sW[tap][ci][(n_lo >> 2) + c4];
+                    for (int jj = 0; jj < 4; jj++) {
+                        const int j = c4 * 4 + jj;
+                        const f16vec2 bj = f16vec2(b4[jj]);
+                        acc01[j] = a01 * bj + acc01[j];
+                        acc23[j] = a23 * bj + acc23[j];
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    const int OH = P_M / P_OW;
+    if (oy >= OH) return;
+    for (int j = 0; j < RN; j++) {
+        const int oc = n0 + n_lo + j;
+        if (oc >= P_OC) continue;
+        const float bv = float(b[P_BOFF + oc]);
+        const float av0 = float(acc01[j].x);
+        const float av1 = float(acc01[j].y);
+        const float av2 = float(acc23[j].x);
+        const float av3 = float(acc23[j].y);
+        float vv[4] = { av0, av1, av2, av3 };
+#if CONV_PATCH_VEC_STORE
+        float outv[4];
+        const int mbase = oy * P_OW + ox;
+        for (int i = 0; i < 4; i++) {
+            float v = vv[i] + bv;
+            if (P_ACT != 0) v = v / (1.0 + exp(-v));
+            if (P_ROFF >= 0) v = float(ST(v)) + float(r[P_ROFF + oc * P_M + mbase + i]);
+            outv[i] = v;
+        }
+        if (ox + 3 < P_OW) {
+            y4[(P_YOFF + oc * P_M + mbase) >> 2] = V4(outv[0], outv[1], outv[2], outv[3]);
+        } else {
+            for (int i = 0; i < 4 && ox + i < P_OW; i++)
+                y4[(P_YOFF + oc * P_M + mbase + i) >> 2][(mbase + i) & 3] = ST(outv[i]);
+        }
+#else
+        for (int i = 0; i < 4 && ox + i < P_OW; i++) {
+            const int m = oy * P_OW + ox + i;
+            float v = vv[i] + bv;
+            if (P_ACT != 0) v = v / (1.0 + exp(-v));
+            if (P_ROFF >= 0) v = float(ST(v)) + float(r[P_ROFF + oc * P_M + m]);
+            y[P_YOFF + oc * P_M + m] = ST(v);
+        }
+#endif
+    }
+}

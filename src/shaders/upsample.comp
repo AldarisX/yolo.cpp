@@ -1,0 +1,74 @@
+// upsample.comp - nearest neighbour, integer ratio. v: 0 IH 1 IW 2 OH 3 OW 4 C 5 xoff 6 yoff 7 total
+#version 460
+#if USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define ST float16_t
+#define V4 f16vec4
+#else
+#define ST float
+#define V4 vec4
+#endif
+
+#ifndef UPSAMPLE_VEC4
+#define UPSAMPLE_VEC4 0
+#endif
+
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC { int v[32]; } pc;
+
+layout(binding = 0, std430) readonly buffer SX { ST x[]; };
+#if UPSAMPLE_VEC4
+layout(binding = 1, std430) writeonly buffer SY { V4 y4[]; };
+#else
+layout(binding = 1, std430) writeonly buffer SY { ST y[]; };
+#endif
+
+#define P_IH   pc.v[0]
+#define P_IW   pc.v[1]
+#define P_OH   pc.v[2]
+#define P_OW   pc.v[3]
+#define P_XOFF pc.v[5]
+#define P_YOFF pc.v[6]
+#define P_TOT  pc.v[7]
+
+void main() {
+#if UPSAMPLE_VEC4
+    const int cols = P_OW / 4;
+    const uint gstride = gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+    for (int vi = int(gl_GlobalInvocationID.x); vi < P_TOT / 4; vi += int(gstride)) {
+        const int ow0 = (vi % cols) * 4;
+        const int row = vi / cols;
+        const int oh = row % P_OH;
+        const int c = row / P_OH;
+        const int iy = oh * P_IH / P_OH;
+        const int base = P_XOFF + (c * P_IH + iy) * P_IW;
+        V4 v;
+        const int ratio = P_OW / P_IW;
+        if (ratio == 2) {
+            const int ix = (ow0 * P_IW) / P_OW;
+            const ST a = x[base + ix], b = x[base + ix + 1];
+            v = V4(a, a, b, b);
+        } else if (ratio == 1) {
+            const int ix = (ow0 * P_IW) / P_OW;
+            v = V4(x[base + ix], x[base + ix + 1], x[base + ix + 2], x[base + ix + 3]);
+        } else {
+            for (int q = 0; q < 4; q++) {
+                const int ow = ow0 + q;
+                v[q] = x[base + (ow * P_IW) / P_OW];
+            }
+        }
+        y4[(P_YOFF + vi * 4) >> 2] = v;
+    }
+#else
+    const uint gstride = gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+    for (int idx = int(gl_GlobalInvocationID.x); idx < P_TOT; idx += int(gstride)) {
+        const int ow = idx % P_OW;
+        const int oh = (idx / P_OW) % P_OH;
+        const int c = idx / (P_OW * P_OH);
+        const int iy = oh * P_IH / P_OH;
+        const int ix = ow * P_IW / P_OW;
+        y[P_YOFF + idx] = x[P_XOFF + (c * P_IH + iy) * P_IW + ix];
+    }
+#endif
+}

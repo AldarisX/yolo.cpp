@@ -1,0 +1,64 @@
+// conv_dw_k3s1.comp - specialized depthwise 3x3 stride1 pad1, 4 output columns/thread.
+// v: 0 IH 1 IW 2 OH 3 OW 4 C 5 xoff 6 woff 7 yoff 8 boff 9 act 10 total
+#version 460
+#if USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define ST float16_t
+#define V4 f16vec4
+#else
+#define ST float
+#define V4 vec4
+#endif
+
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC { int v[32]; } pc;
+layout(binding = 0, std430) readonly buffer SX { ST x[]; };
+layout(binding = 1, std430) readonly buffer SW { ST w[]; };
+layout(binding = 2, std430) readonly buffer SB { ST b[]; };
+layout(binding = 3, std430) writeonly buffer SY { V4 y4[]; };
+
+#define P_IH   pc.v[0]
+#define P_IW   pc.v[1]
+#define P_OH   pc.v[2]
+#define P_OW   pc.v[3]
+#define P_C    pc.v[4]
+#define P_XOFF pc.v[5]
+#define P_WOFF pc.v[6]
+#define P_YOFF pc.v[7]
+#define P_BOFF pc.v[8]
+#define P_ACT  pc.v[9]
+#define P_TOT  pc.v[10]
+
+void main() {
+    const uint stride = gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+    const int cols = P_OW / 4;
+    for (int vi = int(gl_GlobalInvocationID.x); vi < P_TOT / 4; vi += int(stride)) {
+        const int ow0 = (vi % cols) * 4;
+        const int row = vi / cols;
+        const int oh = row % P_OH;
+        const int c = row / P_OH;
+        vec4 acc = vec4(0.0);
+        for (int ky = 0; ky < 3; ky++) {
+            const int iy = oh - 1 + ky;
+            if (iy < 0 || iy >= P_IH) continue;
+            const int ibase = P_XOFF + (c * P_IH + iy) * P_IW;
+            for (int kx = 0; kx < 3; kx++) {
+                const int ix0 = ow0 - 1 + kx;
+                const float wv = float(w[P_WOFF + (c * 3 + ky) * 3 + kx]);
+                if (ix0 >= 0 && ix0 + 3 < P_IW) {
+                    acc += vec4(float(x[ibase + ix0]), float(x[ibase + ix0 + 1]),
+                                float(x[ibase + ix0 + 2]), float(x[ibase + ix0 + 3])) * wv;
+                } else {
+                    for (int q = 0; q < 4; q++) {
+                        const int ix = ow0 - 1 + kx + q;
+                        if (ix >= 0 && ix < P_IW) acc[q] += float(x[ibase + ix]) * wv;
+                    }
+                }
+            }
+        }
+        acc += vec4(float(b[P_BOFF + c]));
+        if (P_ACT != 0) acc = acc / (vec4(1.0) + exp(-acc));
+        y4[(P_YOFF + vi * 4) >> 2] = V4(acc);
+    }
+}

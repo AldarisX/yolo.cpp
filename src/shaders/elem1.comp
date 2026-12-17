@@ -1,0 +1,60 @@
+// elem1.comp - single-input elementwise: silu / sigmoid / scale / copy / exp
+// v: 0 total 1 mode 2 xoff 3 yoff 4 scale(float bits)
+#version 460
+#if USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define ST float16_t
+#define VEC f16vec4
+#else
+#define ST float
+#define VEC vec4
+#endif
+
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC { int v[32]; } pc;
+
+layout(binding = 0, std430) readonly buffer SX { VEC x[]; };
+layout(binding = 1, std430) buffer SY { VEC y[]; };
+
+#define P_N    pc.v[0]
+#define P_MODE pc.v[1]
+#define P_XOFF pc.v[2]
+#define P_YOFF pc.v[3]
+#define P_SC   intBitsToFloat(pc.v[4])
+#define P_SCALAR pc.v[5]
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint stride = gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+    const ST one = ST(1.0);
+    const ST scale = ST(P_SC);
+    if (P_SCALAR != 0) {
+        const uint nvec = (uint(P_N) + 3u) / 4u;
+        for (uint i = gid; i < nvec; i += stride) {
+            const VEC xv = x[uint(P_XOFF) / 4u + i];
+            VEC yv;
+            for (uint j = 0u; j < 4u; j++) {
+                const ST v = xv[j];
+                ST r = v;
+                if (P_MODE == 0) r = v / (one + exp(-v));
+                else if (P_MODE == 1) r = one / (one + exp(-v));
+                else if (P_MODE == 2) r = v * scale;
+                else if (P_MODE == 4) r = exp(v);
+                yv[j] = r;
+            }
+            y[uint(P_YOFF) / 4u + i] = yv;
+        }
+        return;
+    }
+    const uint nvec = (uint(P_N) + 3u) / 4u;
+    for (uint i = gid; i < nvec; i += stride) {
+        const VEC v = x[uint(P_XOFF) / 4u + i];
+        VEC r = v;
+        if (P_MODE == 0) r = v / (VEC(one) + exp(-v));          // silu
+        else if (P_MODE == 1) r = VEC(one) / (VEC(one) + exp(-v)); // sigmoid
+        else if (P_MODE == 2) r = v * scale;                    // scale
+        else if (P_MODE == 4) r = exp(v);
+        y[uint(P_YOFF) / 4u + i] = r;
+    }
+}
