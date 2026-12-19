@@ -788,6 +788,7 @@ private:
     bool conv_patch_s2_ = false;
     int conv_patch_chb_ = 0;
     int conv_threads_ = 0;
+    int conv_patch_threads_ = 0;
     uint32_t required_subgroup_ = 0;
     int narrow_max_oc_ = 32;
     bool scalar_elem_ = false;
@@ -1301,6 +1302,9 @@ void VkBackend::prepare(Model& m) {
     // fp16 storage needs storageBuffer16BitAccess in every shader variant; without it the
     // pipelines would fail to create, so degrade to fp32 and say so instead of crashing.
     fp16_ = m.meta.fp16 && probe_.s16;
+    const bool large_amd_igpu =
+        probe_.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
+        probe_.props.vendorID == 0x1002 && probe_.compute_units >= 8;
     f32_shared_ = fp16_ && getenv("YOLO_VK_F32_SHARED") != nullptr &&
                   std::string(getenv("YOLO_VK_F32_SHARED")) != "0";
     // --fp16 opts into half storage. On devices with shaderFloat16, also use packed
@@ -1323,8 +1327,12 @@ void VkBackend::prepare(Model& m) {
         const int v = std::atoi(cpb);
         if (v == 4 || v == 16) conv_patch_chb_ = v;
     }
+    // Packed conv stores benefit from the vec-store kernels on the 780M as well: measured
+    // incremental -0.3..-1.0% on 8 of 10 fp16 models over the split 256/128 schedule, neutral
+    // on yolo11x, +0.4% on yolov8x. Kept only for fp16 on the large AMD integrated target.
     if (const char* vs = getenv("YOLO_VK_CONV_VEC_STORE")) conv_vec_store_ = std::string(vs) != "0";
-    else conv_vec_store_ = probe_.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    else conv_vec_store_ = probe_.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
+                           (large_amd_igpu && fp16_);
     if (const char* mv = getenv("YOLO_VK_MAXPOOL_VEC4")) maxpool_vec4_ = std::string(mv) != "0";
     maxpool_chain_threads_ = probe_.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 128 : 256;
     if (const char* mt = getenv("YOLO_VK_MAXPOOL_CHAIN_THREADS")) {
@@ -1344,9 +1352,21 @@ void VkBackend::prepare(Model& m) {
         if (v == 128 || v == 256 || v == 512) elem2_threads_ = v;
     }
     if (const char* max_oc = getenv("YOLO_VK_NARROW_MAX_OC")) narrow_max_oc_ = std::max(0, std::atoi(max_oc));
-    // Integrated GPUs run the 64x32 path with 64 lanes and the 64x64 path with 128 lanes.
-    // Discrete GPUs retain 256 lanes. YOLO_VK_CONV_THREADS=0|64|128 overrides it.
-    conv_threads_ = probe_.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? -1 : 0;
+    // Small integrated GPUs (the 2-CU 610M class) run the narrow path with 64 lanes and the
+    // other paths with 128 lanes. AMD integrated GPUs with at least 8 CUs have enough parallel
+    // work for 256-lane generic blocks: on the 12-CU Radeon 780M forcing 256 lanes cut
+    // yolo11n fp16 from 5.64 to 4.55 ms and improved stride-2 / 1x1 layers by 8-20%
+    // (packed-fp16 kernels, Radeon driver 32.0.32029.2010). The halo-sharing 3x3s1 patch
+    // kernel is different: 256 lanes regressed yolo11x fp16 by 6.7% and yolov8l/x by 7.6/8.6%
+    // in that larger block, so that path keeps 128 lanes. The same generic-256 default regressed
+    // the largest fp32 models (yolo11x/yolo26x about 1.6-1.7%), so fp32 keeps its old integrated
+    // default and only fp16 opts into this schedule. Discrete GPUs retain 256 lanes on both paths.
+    // YOLO_VK_CONV_THREADS=0|64|128 still overrides both.
+    const bool old_igpu_default =
+        probe_.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
+        (!large_amd_igpu || !fp16_);
+    conv_threads_ = old_igpu_default ? -1 : 0;
+    conv_patch_threads_ = large_amd_igpu ? 128 : (conv_threads_ == 0 ? 256 : 128);
     simt_node_tiles_.clear();
     if (const char* node_tiles = getenv("YOLO_VK_SIMT_NODE_TILES")) {
         std::string spec = node_tiles;
@@ -1362,7 +1382,10 @@ void VkBackend::prepare(Model& m) {
         }
     }    if (const char* ct = getenv("YOLO_VK_CONV_THREADS")) {
         const int v = std::atoi(ct);
-        if (v == 0 || v == 64 || v == 128) conv_threads_ = v;
+        if (v == 0 || v == 64 || v == 128) {
+            conv_threads_ = v;
+            conv_patch_threads_ = v == 128 ? 128 : 256;  // keep the old override semantics
+        }
     }
     // Default to a 16-deep K tile; YOLO_VK_CONV_BK=16|32 overrides it.
     conv_bk32_ = false;
@@ -1858,7 +1881,7 @@ void VkBackend::lower_conv(const Node& nd, int ni) {
                           a.ph == 1 && a.pw == 1 && a.dh == 1 && a.dw == 1 &&
                           in.c >= 64 && ocg >= 64 && (od.w % 4 == 0);
     if (patch_ok) {
-        const bool t128 = conv_threads_ == 128 || conv_threads_ == -1;
+        const bool t128 = conv_patch_threads_ == 128;
         const bool vec_store = conv_vec_store_ && (ybase % 4 == 0);
         const int chb = conv_patch_chb_ ? conv_patch_chb_
                             : (probe_.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 4 : 16);
