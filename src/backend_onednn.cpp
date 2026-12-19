@@ -189,6 +189,32 @@ void copy_concat(const Model& m, const Node& nd, const std::vector<std::vector<f
     const TensorDesc od = m.D(nd.out[0]);
     float* dst = const_cast<float*>(act[(size_t)nd.out[0]].data());
     const int64_t hw = (int64_t)od.h * od.w;
+    int64_t total_elems = 0;
+    for (int tid : nd.in) total_elems += m.D(tid).elems();
+    if (total_elems * (int64_t)sizeof(float) >= 262144) {
+        struct Piece { const float* src; float* dst; int64_t bytes; };
+        std::vector<Piece> pieces;
+        pieces.reserve((size_t)total_elems / (size_t)std::max<int64_t>(1, hw));
+        int axis_off = 0;
+        for (int tid : nd.in) {
+            const TensorDesc sd = m.D(tid);
+            if (sd.n != od.n || sd.h != od.h || sd.w != od.w)
+                throw std::runtime_error("oneDNN concat: input geometry mismatch");
+            const float* src = act[(size_t)tid].data();
+            for (int n = 0; n < sd.n; ++n)
+                for (int c = 0; c < sd.c; ++c)
+                    pieces.push_back({src + ((int64_t)n * sd.c + c) * hw,
+                            dst + ((int64_t)n * od.c + axis_off + c) * hw,
+                            hw * (int64_t)sizeof(float)});
+            axis_off += sd.c;
+        }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+        for (int64_t i = 0; i < (int64_t)pieces.size(); ++i)
+            std::memcpy(pieces[(size_t)i].dst, pieces[(size_t)i].src, (size_t)pieces[(size_t)i].bytes);
+        return;
+    }
     int axis_off = 0;
     for (int tid : nd.in) {
         const TensorDesc sd = m.D(tid);
@@ -205,7 +231,32 @@ void copy_concat(const Model& m, const Node& nd, const std::vector<std::vector<f
 
 void copy_split(const Model& m, const Node& nd, const std::vector<std::vector<float>>& act) {
     const float* src = act[(size_t)nd.in[0]].data();
-    for (const CopyRun& r : split_runs(m, nd)) {
+    const std::vector<CopyRun> runs = split_runs(m, nd);
+    int64_t total_elems = 0;
+    bool fine_grain = true;
+    for (const CopyRun& r : runs) {
+        total_elems += r.outer * r.count;
+        if (r.inner < 256) fine_grain = false;
+    }
+    if (fine_grain && total_elems * (int64_t)sizeof(float) >= 262144) {
+        struct Piece { const float* src; float* dst; int64_t bytes; };
+        std::vector<Piece> pieces;
+        for (const CopyRun& r : runs) {
+            float* dst = const_cast<float*>(act[(size_t)r.dst].data());
+            for (int64_t q = 0; q < r.outer; ++q)
+                for (int64_t a = 0; a < r.axis; ++a)
+                    pieces.push_back({src + r.src_base + q * r.src_stride + a * r.inner,
+                            dst + r.dst_base + q * r.dst_stride + a * r.inner,
+                            r.inner * (int64_t)sizeof(float)});
+        }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+        for (int64_t i = 0; i < (int64_t)pieces.size(); ++i)
+            std::memcpy(pieces[(size_t)i].dst, pieces[(size_t)i].src, (size_t)pieces[(size_t)i].bytes);
+        return;
+    }
+    for (const CopyRun& r : runs) {
         float* dst = const_cast<float*>(act[(size_t)r.dst].data());
         const size_t bytes = sizeof(float) * (size_t)r.count;
         for (int64_t q = 0; q < r.outer; ++q)
@@ -766,7 +817,21 @@ private:
     }
 
     void build_maxpool(Model& m, const Node& nd, size_t node_index) {
-        steps_[node_index].run = [this, &m, &nd]() { maxpool_local(m, nd, act_); };
+        const memory::desc src_md = md4(m.D(nd.in[0]), format_tag::nchw, data_type::f32);
+        const memory::desc dst_md = md4(m.D(nd.out[0]), format_tag::nchw, data_type::f32);
+        try {
+            dnnl::pooling_forward::primitive_desc pd(engine_, prop_kind::forward_inference,
+                    algorithm::pooling_max, src_md, dst_md, {nd.s, nd.s}, {nd.k, nd.k},
+                    {0, 0}, {nd.p, nd.p}, {nd.p, nd.p});
+            memory src(src_md, engine_, act(nd.in[0]));
+            memory dst(dst_md, engine_, act(nd.out[0]));
+            dnnl::pooling_forward prim(pd);
+            steps_[node_index].run = [this, prim, src, dst]() mutable {
+                prim.execute(stream_, {{DNNL_ARG_SRC, src}, {DNNL_ARG_DST, dst}});
+            };
+        } catch (const std::exception&) {
+            steps_[node_index].run = [this, &m, &nd]() { maxpool_local(m, nd, act_); };
+        }
     }
 
     void build_upsample(Model& m, const Node& nd, size_t node_index) {
