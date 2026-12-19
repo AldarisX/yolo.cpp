@@ -286,16 +286,49 @@ void copy_transpose(const Model& m, const Node& nd, const std::vector<std::vecto
     int d[4] = {dd.n, dd.c, dd.h, dd.w};
     const float* src = act[(size_t)nd.in[0]].data();
     float* dst = const_cast<float*>(act[(size_t)nd.out[0]].data());
-    for (int no = 0; no < d[0]; ++no) {
-        for (int co = 0; co < d[1]; ++co) {
-            for (int ho = 0; ho < d[2]; ++ho) {
-                for (int wo = 0; wo < d[3]; ++wo) {
-                    int o[4] = {no, co, ho, wo};
-                    int i[4] = {0, 0, 0, 0};
-                    for (int k = 0; k < 4; ++k) i[(size_t)nd.sizes[(size_t)k]] = o[(size_t)k];
-                    dst[index4(no, co, ho, wo, d)] = src[index4(i[0], i[1], i[2], i[3], s)];
-                }
+    if (nd.sizes.size() == 4 && nd.sizes[0] == 0 && nd.sizes[1] == 1
+            && nd.sizes[2] == 3 && nd.sizes[3] == 2 && sd.n == dd.n && sd.c == dd.c
+            && sd.h == dd.w && sd.w == dd.h) {
+        constexpr int kTile = 32;
+        const int th = (sd.h + kTile - 1) / kTile;
+        const int tw = (sd.w + kTile - 1) / kTile;
+        const int64_t tasks = (int64_t)sd.n * sd.c * th * tw;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(tasks >= 32)
+#endif
+        for (int64_t task = 0; task < tasks; ++task) {
+            int64_t t = task;
+            const int tile_w = (int)(t % tw); t /= tw;
+            const int tile_h = (int)(t % th); t /= th;
+            const int c = (int)(t % sd.c);
+            const int n = (int)(t / sd.c);
+            const int h0 = tile_h * kTile, h1 = std::min(sd.h, h0 + kTile);
+            const int w0 = tile_w * kTile, w1 = std::min(sd.w, w0 + kTile);
+            const float* sn = src + ((int64_t)n * sd.c + c) * sd.h * sd.w;
+            float* dn = dst + ((int64_t)n * dd.c + c) * dd.h * dd.w;
+            for (int iw = w0; iw < w1; ++iw) {
+                float* dr = dn + (int64_t)iw * dd.w;
+                for (int ih = h0; ih < h1; ++ih) dr[ih] = sn[(int64_t)ih * sd.w + iw];
             }
+        }
+        return;
+    }
+    int inv[4] = {0, 1, 2, 3};
+    for (int k = 0; k < 4; ++k) inv[(size_t)nd.sizes[(size_t)k]] = k;
+    const int64_t rows = (int64_t)d[0] * d[1] * d[2];
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if((int64_t)dd.elems() >= 32768)
+#endif
+    for (int64_t row = 0; row < rows; ++row) {
+        int64_t r = row;
+        const int ho = (int)(r % d[2]); r /= d[2];
+        const int co = (int)(r % d[1]);
+        const int no = (int)(r / d[1]);
+        int o[4] = {no, co, ho, 0};
+        for (int wo = 0; wo < d[3]; ++wo) {
+            o[3] = wo;
+            const int i[4] = {o[inv[0]], o[inv[1]], o[inv[2]], o[inv[3]]};
+            dst[index4(no, co, ho, wo, d)] = src[index4(i[0], i[1], i[2], i[3], s)];
         }
     }
 }
