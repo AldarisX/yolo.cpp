@@ -160,6 +160,12 @@ void quantize_roundtrip(const float* src, uint16_t* half, float* rounded, int64_
     }
 }
 
+void round_to_f16_inplace(float* data, int64_t n) {
+    const int64_t simd_n = n & ~7LL;
+    if (simd_n > 0 && onednn_f16_simd_available()) onednn_f16_round_f32(data, simd_n);
+    for (int64_t i = simd_n; i < n; ++i) data[i] = half_to_float(f32_to_f16(data[i]));
+}
+
 memory::dims dims4(const TensorDesc& d) {
     return {d.n, d.c, d.h, d.w};
 }
@@ -446,6 +452,22 @@ void local_binary(const Model& m, const Node& nd, const std::vector<std::vector<
 }  // namespace
 
 class OneDnnBackend : public Backend {
+    struct ConvPlan {
+        bool active = false;
+        dnnl::convolution_forward::primitive_desc pd;
+        memory::desc src_desc;
+        memory::desc dst_desc;
+    };
+    struct F32Producer {
+        int node = -1;
+        memory::desc desc;
+        float* data = nullptr;
+    };
+    struct NativeTensor {
+        memory::desc desc;
+        float* data = nullptr;
+    };
+
 public:
     explicit OneDnnBackend(int threads) : threads_(threads), engine_(), stream_() {
         const char* mask_text = getenv("YOLO_CPU_MASK");
@@ -485,6 +507,12 @@ public:
         steps_.assign(m.g.nodes.size(), {});
         direct_half_out_.assign(m.g.nodes.size(), 0);
         sink_conv_.assign(m.g.nodes.size(), 0);
+        native_only_node_.assign(m.g.nodes.size(), 0);
+        conv_needs_nchw_.assign(m.g.nodes.size(), 0);
+        conv_plans_.assign(m.g.nodes.size(), {});
+        sink_read_.clear();
+        native_tensors_.clear();
+        f32_producers_.clear();
         act_.assign(m.tensors.size(), {});
         half_.assign(m.tensors.size(), {});
         for (size_t i = 0; i < m.tensors.size(); ++i) {
@@ -505,9 +533,60 @@ public:
             if (fp16_) half_[i].assign((size_t)t.desc.elems(), 0);
         }
 
+        // Try the native fp16 Conv path first. On CPUs without an fp16 Conv
+        // primitive this falls back to f32 compute with fp16-quantized storage.
+        if (fp16_) {
+            for (size_t i = 0; i < m.g.nodes.size(); ++i)
+                if (m.g.nodes[i].op == Op::Conv) build_conv_f16(m, m.g.nodes[i], i);
+        }
+        // Plan all f32 Conv primitives before wiring them. This exposes the
+        // producer/consumer memory descriptors so compatible Conv chains can
+        // stay in oneDNN blocked layout across node boundaries.
         for (size_t i = 0; i < m.g.nodes.size(); ++i) {
-            switch (m.g.nodes[i].op) {
-                case Op::Conv: build_conv(m, m.g.nodes[i], i); break;
+            if (m.g.nodes[i].op == Op::Conv && !direct_half_out_[i])
+                plan_conv_f32(m, m.g.nodes[i], i);
+        }
+
+        std::vector<std::vector<int>> consumers(m.tensors.size());
+        std::vector<int> out_writers(m.tensors.size(), 0);
+        for (size_t i = 0; i < m.g.nodes.size(); ++i)
+            for (int tid : m.g.nodes[i].in) consumers[(size_t)tid].push_back((int)i);
+        for (size_t i = 0; i < m.g.nodes.size(); ++i)
+            for (int tid : m.g.nodes[i].out) out_writers[(size_t)tid]++;
+        std::vector<char> must_nchw(m.tensors.size(), 0);
+        for (int tid : m.g.outputs) if (tid >= 0) must_nchw[(size_t)tid] = 1;
+        for (int tid : m.layer_out) if (tid >= 0) must_nchw[(size_t)tid] = 1;
+
+        for (size_t i = 0; i < m.g.nodes.size(); ++i) {
+            ConvPlan& plan = conv_plans_[i];
+            if (!plan.active) continue;
+            const Node& nd = m.g.nodes[i];
+            const int out_tid = nd.out[0];
+            const bool unique_writer = out_writers[(size_t)out_tid] == 1;
+            bool need_nchw = !unique_writer || nd.sink_tid >= 0 || must_nchw[(size_t)out_tid]
+                    || consumers[(size_t)out_tid].empty();
+            if (!need_nchw) {
+                for (int cj : consumers[(size_t)out_tid]) {
+                    const Node& cn = m.g.nodes[(size_t)cj];
+                    const ConvPlan& cp = conv_plans_[(size_t)cj];
+                    if (cn.op != Op::Conv || !cp.active || !(cp.src_desc == plan.dst_desc)) {
+                        need_nchw = true;
+                        break;
+                    }
+                }
+            }
+            conv_needs_nchw_[i] = need_nchw ? 1 : 0;
+            native_only_node_[i] = need_nchw ? 0 : 1;
+            if (unique_writer) f32_producers_[out_tid] = F32Producer{(int)i, plan.dst_desc, nullptr};
+        }
+
+        for (size_t i = 0; i < m.g.nodes.size(); ++i) {
+            const Op op = m.g.nodes[i].op;
+            if (op == Op::Conv) {
+                if (conv_plans_[i].active) connect_conv_f32(m, m.g.nodes[i], i);
+                continue;
+            }
+            switch (op) {
                 case Op::MatMul: build_matmul(m, m.g.nodes[i], i); break;
                 case Op::Softmax: build_softmax(m, m.g.nodes[i], i); break;
                 case Op::Silu: build_local(m, m.g.nodes[i], i, 0); break;
@@ -523,6 +602,7 @@ public:
                 case Op::Transpose: build_transpose(m, m.g.nodes[i], i); break;
                 case Op::Reshape: build_reshape(m, m.g.nodes[i], i); break;
                 case Op::Identity: build_identity(i); break;
+                case Op::Conv: break;
             }
         }
         stream_.wait();
@@ -549,7 +629,7 @@ public:
             try {
                 if (steps_[i].run) steps_[i].run();
                 stream_.wait();
-                if (!direct_half_out_[i] && !sink_conv_[i]) store_outputs(nd);
+                if (!direct_half_out_[i] && !sink_conv_[i] && !native_only_node_[i]) store_outputs(nd);
             } catch (const std::exception& e) {
                 throw std::runtime_error(strfmt("oneDNN node %zu '%s' (%s): %s", i, nd.name.c_str(),
                         op_name(nd.op), e.what()));
@@ -566,6 +646,16 @@ public:
             const int64_t off = sr->second.second;
             if (fp16_) halves_to_floats(half_[(size_t)src_tid].data() + off, dst, n);
             else std::memcpy(dst, act_[(size_t)src_tid].data() + off, sizeof(float) * (size_t)n);
+            return;
+        }
+        auto nt = native_tensors_.find(tid);
+        if (nt != native_tensors_.end()) {
+            const memory::desc plain_md = md4(model_->D(tid), format_tag::nchw, data_type::f32);
+            memory src(nt->second.desc, engine_, nt->second.data);
+            memory dst(plain_md, engine_, dst);
+            dnnl::reorder reorder(src, dst);
+            reorder.execute(stream_, src, dst);
+            stream_.wait();
             return;
         }
         if (fp16_) halves_to_floats(half_[(size_t)tid].data(), dst, n);
@@ -613,11 +703,6 @@ private:
             uint16_t* h = half_[(size_t)tid].data();
             quantize_roundtrip(f, h, f, n);
         }
-    }
-
-    void build_conv(Model& m, const Node& nd, size_t node_index) {
-        if (fp16_ && build_conv_f16(m, nd, node_index)) return;
-        build_conv_f32(m, nd, node_index);
     }
 
     bool build_conv_f16(Model& m, const Node& nd, size_t node_index) {
@@ -698,7 +783,7 @@ private:
         return true;
     }
 
-    void build_conv_f32(Model& m, const Node& nd, size_t node_index) {
+    void plan_conv_f32(Model& m, const Node& nd, size_t node_index) {
         const ConvAttrs& a = nd.conv;
         const TensorDesc in = m.D(nd.in[0]);
         const TensorDesc out = m.D(nd.out[0]);
@@ -706,8 +791,6 @@ private:
         const int icg = in.c / a.groups;
 
         const data_type io_dt = data_type::f32;
-        const memory::desc plain_src_md = md4(in, format_tag::nchw, io_dt);
-        const memory::desc plain_dst_md = md4(out, format_tag::nchw, io_dt);
         const memory::desc src_md = md4(in, format_tag::any);
         const memory::desc dst_md = md4(out, format_tag::any);
         const memory::desc wei_src_md = a.groups == 1
@@ -732,9 +815,9 @@ private:
         const memory::dims pad_l = {a.ph, a.pw};
         const memory::dims pad_r = {a.ph, a.pw};
 
-        dnnl::convolution_forward::primitive_desc pd;
+        ConvPlan& plan = conv_plans_[node_index];
         try {
-            pd = dnnl::convolution_forward::primitive_desc(
+            plan.pd = dnnl::convolution_forward::primitive_desc(
                     engine_, prop_kind::forward_inference, algorithm::convolution_direct,
                     src_md, wei_any_md, bias_md, dst_md, strides, dilates, pad_l, pad_r, attr);
         } catch (const std::exception& e) {
@@ -743,45 +826,89 @@ private:
                     a.ph, a.pw, a.groups, e.what()));
         }
 
-        const memory::desc wei_dst_md = pd.weights_desc();
+        const memory::desc wei_dst_md = plan.pd.weights_desc();
         if (wei_dst_md.get_size() % sizeof(float) != 0)
             throw std::runtime_error("oneDNN conv: packed weights are not float sized");
         packed_[nd.in[1]].assign((size_t)(wei_dst_md.get_size() / sizeof(float)), 0.0f);
-        packed_[nd.in[2]].assign((size_t)(pd.bias_desc().get_size() / sizeof(float)), 0.0f);
+        packed_[nd.in[2]].assign((size_t)(plan.pd.bias_desc().get_size() / sizeof(float)), 0.0f);
 
         memory wei_src(wei_src_md, engine_, const_cast<float*>(weight_data(m, nd.in[1])));
         memory wei_dst(wei_dst_md, engine_, packed_[nd.in[1]].data());
         dnnl::reorder(wei_src, wei_dst).execute(stream_, wei_src, wei_dst);
 
         memory bias_src(bias_md, engine_, const_cast<float*>(m.T(nd.in[2]).host.data()));
-        memory bias_dst(pd.bias_desc(), engine_, packed_[nd.in[2]].data());
+        memory bias_dst(plan.pd.bias_desc(), engine_, packed_[nd.in[2]].data());
         dnnl::reorder(bias_src, bias_dst).execute(stream_, bias_src, bias_dst);
 
-        const memory::desc conv_src_md = pd.src_desc();
-        const memory::desc conv_dst_md = pd.dst_desc();
-        conv_src_tmp_[node_index].assign((size_t)(conv_src_md.get_size() / sizeof(float)), 0.0f);
-        conv_dst_tmp_[node_index].assign((size_t)(conv_dst_md.get_size() / sizeof(float)), 0.0f);
+        plan.src_desc = plan.pd.src_desc();
+        plan.dst_desc = plan.pd.dst_desc();
+        if (plan.src_desc.get_size() % sizeof(float) != 0
+                || plan.dst_desc.get_size() % sizeof(float) != 0)
+            throw std::runtime_error("oneDNN conv: blocked buffers are not float sized");
+        plan.active = true;
+    }
 
-        memory src_plain(plain_src_md, engine_, act(nd.in[0]));
+    void connect_conv_f32(Model& m, const Node& nd, size_t node_index) {
+        const ConvPlan& plan = conv_plans_[node_index];
+        const TensorDesc in = m.D(nd.in[0]);
+        const TensorDesc out = m.D(nd.out[0]);
+        const int64_t dst_elems = (int64_t)(plan.dst_desc.get_size() / sizeof(float));
+        conv_dst_tmp_[node_index].assign((size_t)dst_elems, 0.0f);
+        float* dst_native_data = conv_dst_tmp_[node_index].data();
+        memory dst_native(plan.dst_desc, engine_, dst_native_data);
+
+        auto prod = f32_producers_.find(nd.in[0]);
+        const bool reuse_native = prod != f32_producers_.end()
+                && prod->second.node < (int)node_index && prod->second.data != nullptr
+                && prod->second.desc == plan.src_desc;
+        std::shared_ptr<dnnl::reorder> rin;
+        memory src_plain;
+        memory src_exec;
+        if (reuse_native) {
+            src_exec = memory(plan.src_desc, engine_, prod->second.data);
+        } else {
+            const int64_t src_elems = (int64_t)(plan.src_desc.get_size() / sizeof(float));
+            conv_src_tmp_[node_index].assign((size_t)src_elems, 0.0f);
+            src_plain = memory(md4(in, format_tag::nchw, data_type::f32), engine_, act(nd.in[0]));
+            src_exec = memory(plan.src_desc, engine_, conv_src_tmp_[node_index].data());
+            rin = std::make_shared<dnnl::reorder>(src_plain, src_exec);
+        }
+        auto own = f32_producers_.find(nd.out[0]);
+        if (own != f32_producers_.end() && own->second.node == (int)node_index)
+            own->second.data = dst_native_data;
+
+        memory wei_dst(plan.pd.weights_desc(), engine_, packed_[nd.in[1]].data());
+        memory bias_dst(plan.pd.bias_desc(), engine_, packed_[nd.in[2]].data());
+
         const bool sink = nd.sink_tid >= 0 && out.n == 1 && m.D(nd.sink_tid).n == 1;
         const int64_t sink_off = sink ? (int64_t)nd.sink_off * out.h * out.w : 0;
-        memory dst_plain(plain_dst_md, engine_,
-                sink ? act(nd.sink_tid) + sink_off : act(nd.out[0]));
-        if (sink) {
-            sink_conv_[node_index] = 1;
-            sink_read_[nd.out[0]] = {nd.sink_tid, sink_off};
+        std::shared_ptr<dnnl::reorder> rout;
+        memory dst_plain;
+        if (conv_needs_nchw_[node_index]) {
+            const memory::desc plain_dst_md = md4(out, format_tag::nchw, data_type::f32);
+            dst_plain = memory(plain_dst_md, engine_,
+                    sink ? act(nd.sink_tid) + sink_off : act(nd.out[0]));
+            rout = std::make_shared<dnnl::reorder>(dst_native, dst_plain);
+            if (sink) {
+                sink_conv_[node_index] = 1;
+                sink_read_[nd.out[0]] = {nd.sink_tid, sink_off};
+            }
+        } else {
+            // This tensor is consumed only by Conv nodes with the same blocked
+            // descriptor; it never needs a materialized NCHW copy.
+            native_tensors_[nd.out[0]] = NativeTensor{plan.dst_desc, dst_native_data};
         }
-        memory src_conv(conv_src_md, engine_, conv_src_tmp_[node_index].data());
-        memory dst_conv(conv_dst_md, engine_, conv_dst_tmp_[node_index].data());
-        dnnl::reorder rin(src_plain, src_conv);
-        dnnl::reorder rout(dst_conv, dst_plain);
-        dnnl::convolution_forward prim(pd);
-        steps_[node_index].run = [this, rin, rout, prim,
-                                  src_plain, src_conv, wei_dst, bias_dst, dst_conv, dst_plain]() mutable {
-            rin.execute(stream_, src_plain, src_conv);
-            prim.execute(stream_, {{DNNL_ARG_SRC, src_conv}, {DNNL_ARG_WEIGHTS, wei_dst},
-                                   {DNNL_ARG_BIAS, bias_dst}, {DNNL_ARG_DST, dst_conv}});
-            rout.execute(stream_, dst_conv, dst_plain);
+
+        dnnl::convolution_forward prim(plan.pd);
+        const bool fp16 = fp16_;
+        steps_[node_index].run = [this, prim, src_plain, src_exec, wei_dst, bias_dst,
+                                   dst_native, dst_plain, rin, rout, fp16,
+                                   dst_native_data, dst_elems]() mutable {
+            if (rin) rin->execute(stream_, src_plain, src_exec);
+            prim.execute(stream_, {{DNNL_ARG_SRC, src_exec}, {DNNL_ARG_WEIGHTS, wei_dst},
+                                   {DNNL_ARG_BIAS, bias_dst}, {DNNL_ARG_DST, dst_native}});
+            if (fp16) round_to_f16_inplace(dst_native_data, dst_elems);
+            if (rout) rout->execute(stream_, dst_native, dst_plain);
         };
     }
 
@@ -909,6 +1036,11 @@ private:
     std::map<size_t, std::vector<uint16_t>> conv_dst_h_tmp_;
     std::vector<char> direct_half_out_;
     std::vector<char> sink_conv_;
+    std::vector<char> native_only_node_;
+    std::vector<char> conv_needs_nchw_;
+    std::vector<ConvPlan> conv_plans_;
+    std::map<int, NativeTensor> native_tensors_;
+    std::map<int, F32Producer> f32_producers_;
     std::map<int, std::pair<int, int64_t>> sink_read_;
     std::vector<Step> steps_;
     std::vector<Timing> timings_;

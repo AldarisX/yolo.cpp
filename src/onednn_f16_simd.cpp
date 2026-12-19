@@ -57,6 +57,12 @@ inline void roundtrip8(const float* src, uint16_t* half, float* rounded) {
     _mm256_storeu_ps(rounded, _mm256_cvtph_ps(h));
 }
 
+inline void round_f32_8(float* data) {
+    const __m256 v = _mm256_loadu_ps(data);
+    const __m128i h = _mm256_cvtps_ph(v, kRoundNearest);
+    _mm256_storeu_ps(data, _mm256_cvtph_ps(h));
+}
+
 }  // namespace
 
 bool onednn_f16_simd_available() {
@@ -109,12 +115,28 @@ void onednn_f16_f32_roundtrip(const float* src, uint16_t* half, float* rounded, 
     }
 }
 
+void onednn_f16_round_f32(float* data, int64_t n) {
+#if defined(_OPENMP)
+#pragma omp parallel if(n >= 32768)
+#endif
+    {
+        unsigned saved = 0;
+        clear_ftz_daz(saved);
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+        for (int64_t i = 0; i < n; i += 8) round_f32_8(data + i);
+        restore_mxcsr(saved);
+    }
+}
+
 #else
 
 bool onednn_f16_simd_available() { return false; }
 void onednn_f16_f32_to_half(const float*, uint16_t*, int64_t) {}
 void onednn_f16_half_to_f32(const uint16_t*, float*, int64_t) {}
 void onednn_f16_f32_roundtrip(const float*, uint16_t*, float*, int64_t) {}
+void onednn_f16_round_f32(float*, int64_t) {}
 
 #endif
 }  // namespace yolo
