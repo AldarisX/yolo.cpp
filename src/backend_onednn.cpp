@@ -5,6 +5,7 @@
 // use straightforward local kernels so the backend is complete from day one.
 #include "graph.h"
 #include "lowering.h"
+#include "onednn_f16_simd.h"
 
 #include <oneapi/dnnl/dnnl.hpp>
 
@@ -111,12 +112,52 @@ uint16_t f32_to_f16(float value) {
     return sign;
 }
 
+// Exact IEEE binary16 -> binary32 conversion. core.h's shared helper mis-scales
+// half subnormals by 2^1; keep the oneDNN scalar fallback bit-identical to F16C.
+float half_to_float(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    const uint32_t mant = h & 0x3ffu;
+    uint32_t out;
+    if (exp == 0) {
+        if (mant == 0) {
+            out = sign;
+        } else {
+            int shift = 0;
+            uint32_t m = mant;
+            while ((m & 0x400u) == 0) { m <<= 1; ++shift; }
+            out = sign | ((uint32_t)(113 - shift) << 23) | ((m & 0x3ffu) << 13);
+        }
+    } else if (exp == 0x1fu) {
+        out = sign | 0x7f800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f;
+    std::memcpy(&f, &out, sizeof(f));
+    return f;
+}
+
 void floats_to_half(const float* src, uint16_t* dst, int64_t n) {
-    for (int64_t i = 0; i < n; ++i) dst[i] = f32_to_f16(src[i]);
+    const int64_t simd_n = n & ~7LL;
+    if (simd_n > 0 && onednn_f16_simd_available()) onednn_f16_f32_to_half(src, dst, simd_n);
+    for (int64_t i = simd_n; i < n; ++i) dst[i] = f32_to_f16(src[i]);
 }
 
 void halves_to_floats(const uint16_t* src, float* dst, int64_t n) {
-    for (int64_t i = 0; i < n; ++i) dst[i] = fp16_to_fp32(src[i]);
+    const int64_t simd_n = n & ~7LL;
+    if (simd_n > 0 && onednn_f16_simd_available()) onednn_f16_half_to_f32(src, dst, simd_n);
+    for (int64_t i = simd_n; i < n; ++i) dst[i] = half_to_float(src[i]);
+}
+
+void quantize_roundtrip(const float* src, uint16_t* half, float* rounded, int64_t n) {
+    const int64_t simd_n = n & ~7LL;
+    if (simd_n > 0 && onednn_f16_simd_available()) onednn_f16_f32_roundtrip(src, half, rounded, simd_n);
+    for (int64_t i = simd_n; i < n; ++i) {
+        const uint16_t h = f32_to_f16(src[i]);
+        half[i] = h;
+        rounded[i] = half_to_float(h);
+    }
 }
 
 memory::dims dims4(const TensorDesc& d) {
@@ -333,7 +374,7 @@ public:
                     for (size_t k = 0; k < t.host.size(); ++k) {
                         const uint16_t quantization_half = f32_to_f16(t.host[k]);
                         weights_h_[(int)i][k] = quantization_half;
-                        quant_weights_[(int)i][k] = fp16_to_fp32(quantization_half);
+                        quant_weights_[(int)i][k] = half_to_float(quantization_half);
                     }
                 }
                 continue;
@@ -371,14 +412,9 @@ public:
 
     void set_input(int tid, const float* data) override {
         const int64_t n = model_->D(tid).elems();
-        std::memcpy(act_[(size_t)tid].data(), data, sizeof(float) * (size_t)n);
         if (fp16_) {
-            for (int64_t i = 0; i < n; ++i) {
-                const uint16_t h = f32_to_f16(data[i]);
-                half_[(size_t)tid][(size_t)i] = h;
-                act_[(size_t)tid][(size_t)i] = fp16_to_fp32(h);
-            }
-        }
+            quantize_roundtrip(data, half_[(size_t)tid].data(), act_[(size_t)tid].data(), n);
+        } else std::memcpy(act_[(size_t)tid].data(), data, sizeof(float) * (size_t)n);
     }
 
     void run() override {
@@ -445,10 +481,7 @@ private:
             const int64_t n = model_->D(tid).elems();
             float* f = act_[(size_t)tid].data();
             uint16_t* h = half_[(size_t)tid].data();
-            for (int64_t i = 0; i < n; ++i) {
-                h[i] = f32_to_f16(f[i]);
-                f[i] = fp16_to_fp32(h[i]);
-            }
+            quantize_roundtrip(f, h, f, n);
         }
     }
 
