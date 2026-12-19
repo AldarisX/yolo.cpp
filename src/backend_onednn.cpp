@@ -4,6 +4,7 @@
 // (convolution, matmul and softmax); the small shape/copy/elementwise nodes
 // use straightforward local kernels so the backend is complete from day one.
 #include "graph.h"
+#include "lowering.h"
 
 #include <oneapi/dnnl/dnnl.hpp>
 
@@ -143,51 +144,32 @@ void copy_4d(const float* src, const TensorDesc& sd, float* dst, const TensorDes
 }
 
 void copy_concat(const Model& m, const Node& nd, const std::vector<std::vector<float>>& act) {
+    if (nd.axis != 1) throw std::runtime_error("oneDNN concat: only channel axis is supported");
     const TensorDesc od = m.D(nd.out[0]);
-    int odims[4] = {od.n, od.c, od.h, od.w};
     float* dst = const_cast<float*>(act[(size_t)nd.out[0]].data());
+    const int64_t hw = (int64_t)od.h * od.w;
     int axis_off = 0;
     for (int tid : nd.in) {
         const TensorDesc sd = m.D(tid);
-        int sdims[4] = {sd.n, sd.c, sd.h, sd.w};
+        if (sd.n != od.n || sd.h != od.h || sd.w != od.w)
+            throw std::runtime_error("oneDNN concat: input geometry mismatch");
         const float* src = act[(size_t)tid].data();
-        for (int n = 0; n < sd.n; ++n) {
-            for (int c = 0; c < sd.c; ++c) {
-                for (int h = 0; h < sd.h; ++h) {
-                    for (int w = 0; w < sd.w; ++w) {
-                        int o[4] = {n, c, h, w};
-                        o[nd.axis] += axis_off;
-                        dst[index4(o[0], o[1], o[2], o[3], odims)] =
-                                src[index4(n, c, h, w, sdims)];
-                    }
-                }
-            }
-        }
-        axis_off += sdims[nd.axis];
+        const int64_t block = (int64_t)sd.c * hw;
+        for (int n = 0; n < sd.n; ++n)
+            std::memcpy(dst + ((int64_t)n * od.c + axis_off) * hw,
+                    src + (int64_t)n * block, sizeof(float) * (size_t)block);
+        axis_off += sd.c;
     }
 }
 
 void copy_split(const Model& m, const Node& nd, const std::vector<std::vector<float>>& act) {
-    const TensorDesc sd = m.D(nd.in[0]);
-    int sdims[4] = {sd.n, sd.c, sd.h, sd.w};
     const float* src = act[(size_t)nd.in[0]].data();
-    int axis_off = 0;
-    for (size_t k = 0; k < nd.out.size(); ++k) {
-        const TensorDesc dd = m.D(nd.out[k]);
-        int ddims[4] = {dd.n, dd.c, dd.h, dd.w};
-        float* dst = const_cast<float*>(act[(size_t)nd.out[k]].data());
-        for (int n = 0; n < dd.n; ++n) {
-            for (int c = 0; c < dd.c; ++c) {
-                for (int h = 0; h < dd.h; ++h) {
-                    for (int w = 0; w < dd.w; ++w) {
-                        int i[4] = {n, c, h, w};
-                        i[nd.axis] += axis_off;
-                        dst[index4(n, c, h, w, ddims)] = src[index4(i[0], i[1], i[2], i[3], sdims)];
-                    }
-                }
-            }
-        }
-        axis_off += ddims[nd.axis];
+    for (const CopyRun& r : split_runs(m, nd)) {
+        float* dst = const_cast<float*>(act[(size_t)r.dst].data());
+        const size_t bytes = sizeof(float) * (size_t)r.count;
+        for (int64_t q = 0; q < r.outer; ++q)
+            std::memcpy(dst + r.dst_base + q * r.dst_stride,
+                    src + r.src_base + q * r.src_stride, bytes);
     }
 }
 
