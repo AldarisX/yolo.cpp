@@ -184,28 +184,33 @@ void copy_4d(const float* src, const TensorDesc& sd, float* dst, const TensorDes
                     dst[index4(n, c, h, w, d)] = src[index4(n, c, h, w, s)];
 }
 
-void copy_concat(const Model& m, const Node& nd, const std::vector<std::vector<float>>& act) {
+void copy_concat(const Model& m, const Node& nd, const std::vector<std::vector<float>>& act,
+        const std::vector<char>& skip_mask) {
     if (nd.axis != 1) throw std::runtime_error("oneDNN concat: only channel axis is supported");
     const TensorDesc od = m.D(nd.out[0]);
     float* dst = const_cast<float*>(act[(size_t)nd.out[0]].data());
     const int64_t hw = (int64_t)od.h * od.w;
     int64_t total_elems = 0;
-    for (int tid : nd.in) total_elems += m.D(tid).elems();
+    for (size_t k = 0; k < nd.in.size(); ++k)
+        if (!skip_mask[k]) total_elems += m.D(nd.in[k]).elems();
     if (total_elems * (int64_t)sizeof(float) >= 262144) {
         struct Piece { const float* src; float* dst; int64_t bytes; };
         std::vector<Piece> pieces;
         pieces.reserve((size_t)total_elems / (size_t)std::max<int64_t>(1, hw));
         int axis_off = 0;
-        for (int tid : nd.in) {
+        for (size_t k = 0; k < nd.in.size(); ++k) {
+            const int tid = nd.in[k];
             const TensorDesc sd = m.D(tid);
             if (sd.n != od.n || sd.h != od.h || sd.w != od.w)
                 throw std::runtime_error("oneDNN concat: input geometry mismatch");
-            const float* src = act[(size_t)tid].data();
-            for (int n = 0; n < sd.n; ++n)
-                for (int c = 0; c < sd.c; ++c)
-                    pieces.push_back({src + ((int64_t)n * sd.c + c) * hw,
-                            dst + ((int64_t)n * od.c + axis_off + c) * hw,
-                            hw * (int64_t)sizeof(float)});
+            if (!skip_mask[k]) {
+                const float* src = act[(size_t)tid].data();
+                for (int n = 0; n < sd.n; ++n)
+                    for (int c = 0; c < sd.c; ++c)
+                        pieces.push_back({src + ((int64_t)n * sd.c + c) * hw,
+                                dst + ((int64_t)n * od.c + axis_off + c) * hw,
+                                hw * (int64_t)sizeof(float)});
+            }
             axis_off += sd.c;
         }
 #if defined(_OPENMP)
@@ -216,15 +221,18 @@ void copy_concat(const Model& m, const Node& nd, const std::vector<std::vector<f
         return;
     }
     int axis_off = 0;
-    for (int tid : nd.in) {
+    for (size_t k = 0; k < nd.in.size(); ++k) {
+        const int tid = nd.in[k];
         const TensorDesc sd = m.D(tid);
         if (sd.n != od.n || sd.h != od.h || sd.w != od.w)
             throw std::runtime_error("oneDNN concat: input geometry mismatch");
-        const float* src = act[(size_t)tid].data();
-        const int64_t block = (int64_t)sd.c * hw;
-        for (int n = 0; n < sd.n; ++n)
-            std::memcpy(dst + ((int64_t)n * od.c + axis_off) * hw,
-                    src + (int64_t)n * block, sizeof(float) * (size_t)block);
+        if (!skip_mask[k]) {
+            const float* src = act[(size_t)tid].data();
+            const int64_t block = (int64_t)sd.c * hw;
+            for (int n = 0; n < sd.n; ++n)
+                std::memcpy(dst + ((int64_t)n * od.c + axis_off) * hw,
+                        src + (int64_t)n * block, sizeof(float) * (size_t)block);
+        }
         axis_off += sd.c;
     }
 }
@@ -476,6 +484,7 @@ public:
         fp16_ = m.meta.fp16;
         steps_.assign(m.g.nodes.size(), {});
         direct_half_out_.assign(m.g.nodes.size(), 0);
+        sink_conv_.assign(m.g.nodes.size(), 0);
         act_.assign(m.tensors.size(), {});
         half_.assign(m.tensors.size(), {});
         for (size_t i = 0; i < m.tensors.size(); ++i) {
@@ -540,7 +549,7 @@ public:
             try {
                 if (steps_[i].run) steps_[i].run();
                 stream_.wait();
-                if (!direct_half_out_[i]) store_outputs(nd);
+                if (!direct_half_out_[i] && !sink_conv_[i]) store_outputs(nd);
             } catch (const std::exception& e) {
                 throw std::runtime_error(strfmt("oneDNN node %zu '%s' (%s): %s", i, nd.name.c_str(),
                         op_name(nd.op), e.what()));
@@ -551,6 +560,14 @@ public:
 
     void get(int tid, float* dst) override {
         const int64_t n = model_->D(tid).elems();
+        auto sr = sink_read_.find(tid);
+        if (sr != sink_read_.end()) {
+            const int src_tid = sr->second.first;
+            const int64_t off = sr->second.second;
+            if (fp16_) halves_to_floats(half_[(size_t)src_tid].data() + off, dst, n);
+            else std::memcpy(dst, act_[(size_t)src_tid].data() + off, sizeof(float) * (size_t)n);
+            return;
+        }
         if (fp16_) halves_to_floats(half_[(size_t)tid].data(), dst, n);
         else std::memcpy(dst, act_[(size_t)tid].data(), sizeof(float) * (size_t)n);
     }
@@ -746,7 +763,14 @@ private:
         conv_dst_tmp_[node_index].assign((size_t)(conv_dst_md.get_size() / sizeof(float)), 0.0f);
 
         memory src_plain(plain_src_md, engine_, act(nd.in[0]));
-        memory dst_plain(plain_dst_md, engine_, act(nd.out[0]));
+        const bool sink = nd.sink_tid >= 0 && out.n == 1 && m.D(nd.sink_tid).n == 1;
+        const int64_t sink_off = sink ? (int64_t)nd.sink_off * out.h * out.w : 0;
+        memory dst_plain(plain_dst_md, engine_,
+                sink ? act(nd.sink_tid) + sink_off : act(nd.out[0]));
+        if (sink) {
+            sink_conv_[node_index] = 1;
+            sink_read_[nd.out[0]] = {nd.sink_tid, sink_off};
+        }
         memory src_conv(conv_src_md, engine_, conv_src_tmp_[node_index].data());
         memory dst_conv(conv_dst_md, engine_, conv_dst_tmp_[node_index].data());
         dnnl::reorder rin(src_plain, src_conv);
@@ -809,7 +833,20 @@ private:
     }
 
     void build_concat(Model& m, const Node& nd, size_t node_index) {
-        steps_[node_index].run = [this, &m, &nd]() { copy_concat(m, nd, act_); };
+        std::vector<char> skip_mask(nd.in.size(), 0);
+        for (size_t i = 0; i < m.g.nodes.size(); ++i) {
+            const Node& pn = m.g.nodes[i];
+            if (pn.sink_tid != nd.out[0] || !sink_conv_[i]) continue;
+            for (size_t k = 0; k < nd.in.size(); ++k)
+                if (has_index(nd.skip_in, (int)k)) {
+                    // A sunk Conv writes the only consumer input; skip it only when this
+                    // backend actually performed the in-place write (f32 compute path).
+                    int off = 0;
+                    for (size_t q = 0; q < k; ++q) off += m.D(nd.in[q]).c;
+                    if (pn.sink_off == off) skip_mask[k] = 1;
+                }
+        }
+        steps_[node_index].run = [this, &m, &nd, skip_mask]() { copy_concat(m, nd, act_, skip_mask); };
     }
 
     void build_split(Model& m, const Node& nd, size_t node_index) {
@@ -871,6 +908,8 @@ private:
     std::map<size_t, std::vector<uint16_t>> conv_src_h_tmp_;
     std::map<size_t, std::vector<uint16_t>> conv_dst_h_tmp_;
     std::vector<char> direct_half_out_;
+    std::vector<char> sink_conv_;
+    std::map<int, std::pair<int, int64_t>> sink_read_;
     std::vector<Step> steps_;
     std::vector<Timing> timings_;
     bool want_timings_ = false;
