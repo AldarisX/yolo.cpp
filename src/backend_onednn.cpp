@@ -242,15 +242,41 @@ void upsample_nearest(const Model& m, const Node& nd, const std::vector<std::vec
     int d[4] = {dd.n, dd.c, dd.h, dd.w};
     const float* src = act[(size_t)nd.in[0]].data();
     float* dst = const_cast<float*>(act[(size_t)nd.out[0]].data());
-    for (int n = 0; n < dd.n; ++n) {
-        for (int c = 0; c < dd.c; ++c) {
-            for (int h = 0; h < dd.h; ++h) {
-                const int ih = std::min(sd.h - 1, h * sd.h / dd.h);
-                for (int w = 0; w < dd.w; ++w) {
-                    const int iw = std::min(sd.w - 1, w * sd.w / dd.w);
-                    dst[index4(n, c, h, w, d)] = src[index4(n, c, ih, iw, s)];
-                }
+    const int64_t rows = (int64_t)dd.n * dd.c * dd.h;
+    if (dd.h == 2 * sd.h && dd.w == 2 * sd.w) {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(rows * dd.w >= 32768)
+#endif
+        for (int64_t row = 0; row < rows; ++row) {
+            int64_t r = row;
+            const int h = (int)(r % dd.h); r /= dd.h;
+            const int c = (int)(r % dd.c);
+            const int n = (int)(r / dd.c);
+            const int ih = h >> 1;
+            const float* sr = src + index4(n, c, ih, 0, s);
+            float* dr = dst + index4(n, c, h, 0, d);
+            for (int w = 0; w < sd.w; ++w) {
+                const float v = sr[w];
+                dr[2 * w] = v;
+                dr[2 * w + 1] = v;
             }
+        }
+        return;
+    }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if((int64_t)dd.n * dd.c * dd.h * dd.w >= 32768)
+#endif
+    for (int64_t row = 0; row < rows; ++row) {
+        int64_t r = row;
+        const int h = (int)(r % dd.h); r /= dd.h;
+        const int c = (int)(r % dd.c);
+        const int n = (int)(r / dd.c);
+        const int ih = std::min(sd.h - 1, h * sd.h / dd.h);
+        const float* sr = src + index4(n, c, ih, 0, s);
+        float* dr = dst + index4(n, c, h, 0, d);
+        for (int w = 0; w < dd.w; ++w) {
+            const int iw = std::min(sd.w - 1, w * sd.w / dd.w);
+            dr[w] = sr[iw];
         }
     }
 }
@@ -289,11 +315,17 @@ void local_unary(const Model& m, const Node& nd, const std::vector<std::vector<f
     const float* src = act[(size_t)nd.in[0]].data();
     float* dst = const_cast<float*>(act[(size_t)nd.out[0]].data());
     if (kind == 0) {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(n >= 32768)
+#endif
         for (int64_t i = 0; i < n; ++i) {
             const float x = src[i];
             dst[i] = x / (1.0f + std::exp(-x));
         }
     } else {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(n >= 32768)
+#endif
         for (int64_t i = 0; i < n; ++i) dst[i] = 1.0f / (1.0f + std::exp(-src[i]));
     }
 }
@@ -303,6 +335,9 @@ void local_binary(const Model& m, const Node& nd, const std::vector<std::vector<
     float* dst = const_cast<float*>(act[(size_t)nd.out[0]].data());
     if (nd.in.size() == 1) {
         const float* src = act[(size_t)nd.in[0]].data();
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(n >= 32768)
+#endif
         for (int64_t i = 0; i < n; ++i) dst[i] = src[i] * nd.scale;
         return;
     }
@@ -310,9 +345,36 @@ void local_binary(const Model& m, const Node& nd, const std::vector<std::vector<
     const float* b = act[(size_t)nd.in[1]].data();
     const int64_t na = m.D(nd.in[0]).elems();
     const int64_t nb = m.D(nd.in[1]).elems();
+    if (na == n && nb == n) {
+        if (kind == 0) {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(n >= 32768)
+#endif
+            for (int64_t i = 0; i < n; ++i) dst[i] = a[i] + b[i];
+        } else if (kind == 1) {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(n >= 32768)
+#endif
+            for (int64_t i = 0; i < n; ++i) dst[i] = a[i] - b[i];
+        } else if (kind == 2) {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(n >= 32768)
+#endif
+            for (int64_t i = 0; i < n; ++i) dst[i] = a[i] * b[i];
+        } else {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(n >= 32768)
+#endif
+            for (int64_t i = 0; i < n; ++i) dst[i] = a[i] / b[i];
+        }
+        return;
+    }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(n >= 32768)
+#endif
     for (int64_t i = 0; i < n; ++i) {
-        const float av = a[i % na];
-        const float bv = b[i % nb];
+        const float av = na == n ? a[i] : a[i % na];
+        const float bv = nb == n ? b[i] : b[i % nb];
         switch (kind) {
             case 0: dst[i] = av + bv; break;
             case 1: dst[i] = av - bv; break;
