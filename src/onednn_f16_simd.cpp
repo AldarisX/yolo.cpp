@@ -20,12 +20,16 @@ bool detect_f16c() {
     const bool osxsave = (r[2] & (1 << 27)) != 0;
     const bool avx = (r[2] & (1 << 28)) != 0;
     const bool f16c = (r[2] & (1 << 29)) != 0;
-    if (!osxsave || !avx || !f16c) return false;
+    int r7[4] = {0, 0, 0, 0};
+    __cpuidex(r7, 7, 0);
+    const bool avx2 = (r7[1] & (1 << 5)) != 0;
+    if (!osxsave || !avx || !avx2 || !f16c) return false;
     const unsigned long long xcr0 = _xgetbv(0);
     return (xcr0 & 0x6ULL) == 0x6ULL;
 #else
     __builtin_cpu_init();
-    return __builtin_cpu_supports("avx") && __builtin_cpu_supports("f16c");
+    return __builtin_cpu_supports("avx") && __builtin_cpu_supports("avx2")
+            && __builtin_cpu_supports("f16c");
 #endif
 }
 

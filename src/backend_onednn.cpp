@@ -140,20 +140,32 @@ float half_to_float(uint16_t h) {
 
 void floats_to_half(const float* src, uint16_t* dst, int64_t n) {
     const int64_t simd_n = n & ~7LL;
-    if (simd_n > 0 && onednn_f16_simd_available()) onednn_f16_f32_to_half(src, dst, simd_n);
-    for (int64_t i = simd_n; i < n; ++i) dst[i] = f32_to_f16(src[i]);
+    int64_t scalar_i = 0;
+    if (simd_n > 0 && onednn_f16_simd_available()) {
+        onednn_f16_f32_to_half(src, dst, simd_n);
+        scalar_i = simd_n;
+    }
+    for (int64_t i = scalar_i; i < n; ++i) dst[i] = f32_to_f16(src[i]);
 }
 
 void halves_to_floats(const uint16_t* src, float* dst, int64_t n) {
     const int64_t simd_n = n & ~7LL;
-    if (simd_n > 0 && onednn_f16_simd_available()) onednn_f16_half_to_f32(src, dst, simd_n);
-    for (int64_t i = simd_n; i < n; ++i) dst[i] = half_to_float(src[i]);
+    int64_t scalar_i = 0;
+    if (simd_n > 0 && onednn_f16_simd_available()) {
+        onednn_f16_half_to_f32(src, dst, simd_n);
+        scalar_i = simd_n;
+    }
+    for (int64_t i = scalar_i; i < n; ++i) dst[i] = half_to_float(src[i]);
 }
 
 void quantize_roundtrip(const float* src, uint16_t* half, float* rounded, int64_t n) {
     const int64_t simd_n = n & ~7LL;
-    if (simd_n > 0 && onednn_f16_simd_available()) onednn_f16_f32_roundtrip(src, half, rounded, simd_n);
-    for (int64_t i = simd_n; i < n; ++i) {
+    int64_t scalar_i = 0;
+    if (simd_n > 0 && onednn_f16_simd_available()) {
+        onednn_f16_f32_roundtrip(src, half, rounded, simd_n);
+        scalar_i = simd_n;
+    }
+    for (int64_t i = scalar_i; i < n; ++i) {
         const uint16_t h = f32_to_f16(src[i]);
         half[i] = h;
         rounded[i] = half_to_float(h);
@@ -162,8 +174,12 @@ void quantize_roundtrip(const float* src, uint16_t* half, float* rounded, int64_
 
 void round_to_f16_inplace(float* data, int64_t n) {
     const int64_t simd_n = n & ~7LL;
-    if (simd_n > 0 && onednn_f16_simd_available()) onednn_f16_round_f32(data, simd_n);
-    for (int64_t i = simd_n; i < n; ++i) data[i] = half_to_float(f32_to_f16(data[i]));
+    int64_t scalar_i = 0;
+    if (simd_n > 0 && onednn_f16_simd_available()) {
+        onednn_f16_round_f32(data, simd_n);
+        scalar_i = simd_n;
+    }
+    for (int64_t i = scalar_i; i < n; ++i) data[i] = half_to_float(f32_to_f16(data[i]));
 }
 
 memory::dims dims4(const TensorDesc& d) {
