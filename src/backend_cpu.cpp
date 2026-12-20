@@ -1285,22 +1285,32 @@ private:
     }
     void do_softmax(Model& m, const Node& nd) {
         const TensorDesc d = m.D(nd.out[0]);
+        const float* x = act(nd.in[0]);
         float* y = act(nd.out[0]);
-        std::memcpy(y, act(nd.in[0]), sizeof(float) * (size_t)d.elems());
         const int64_t outer = (int64_t)d.n * d.c * d.h;
         const int W = d.w;
-        for (int64_t i = 0; i < outer; i++) {
-            float* p = y + i * W;
-            float mx = -INFINITY;
-            for (int j = 0; j < W; j++) mx = std::max(mx, p[j]);
-            float sum = 0;
-            for (int j = 0; j < W; j++) {
-                p[j] = std::exp(p[j] - mx);
-                sum += p[j];
+        // Attention runs hundreds of independent rows; keep the exact scalar exp/sum order
+        // (so the reference output stays bitwise unchanged) but distribute whole rows across
+        // the pool. Reading x directly also removes the old full-tensor memcpy into y.
+        const int chunks = (int)std::min<int64_t>(pool_->size(), std::max<int64_t>(1, outer));
+        par(chunks, [&](int c) {
+            const int64_t i0 = outer * c / chunks;
+            const int64_t i1 = outer * (c + 1) / chunks;
+            for (int64_t i = i0; i < i1; i++) {
+                const float* src = x + i * W;
+                float* dst = y + i * W;
+                float mx = -INFINITY;
+                for (int j = 0; j < W; j++) mx = std::max(mx, src[j]);
+                float sum = 0;
+                for (int j = 0; j < W; j++) {
+                    const float e = std::exp(src[j] - mx);
+                    dst[j] = e;
+                    sum += e;
+                }
+                const float inv = 1.f / sum;
+                for (int j = 0; j < W; j++) dst[j] *= inv;
             }
-            const float inv = 1.f / sum;
-            for (int j = 0; j < W; j++) p[j] *= inv;
-        }
+        });
     }
 
     Model* model_ = nullptr;
