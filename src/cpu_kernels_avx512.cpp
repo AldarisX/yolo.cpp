@@ -136,14 +136,25 @@ static void gemm_avx512(const float* __restrict w, const float* __restrict a_til
                 if (on > 7) _mm512_storeu_ps(c0 + 7 * m, _mm512_add_ps(acc7, b7));
             }
         }
-        for (; j < mn; j++) {
+        if (j < mn) {
+            // Masked sub-16-lane tail. Keep separate multiply/add here so the rounding stays
+            // identical to the scalar tail used by the other ISA kernels and pre-tail code.
+            const int lanes = mn - j;
+            const __mmask16 mask = (__mmask16)((1u << lanes) - 1u);
+            __m512 acc[8];
+            for (int i = 0; i < 8; i++) acc[i] = _mm512_setzero_ps();
+            const float* ap = a_tile + j;
+            for (int kk = 0; kk < k; kk++, ap += a_stride) {
+                const __m512 av = _mm512_maskz_loadu_ps(mask, ap);
+                for (int i = 0; i < on; i++) {
+                    const __m512 wv = _mm512_set1_ps(w[(size_t)(ob + i) * k + kk]);
+                    acc[i] = _mm512_add_ps(acc[i], _mm512_mul_ps(wv, av));
+                }
+            }
             for (int i = 0; i < on; i++) {
-                const float* wp = w + (size_t)(ob + i) * k;
-                float s = 0.f;
-                for (int kk = 0; kk < k; kk++) s += wp[kk] * a_tile[(size_t)kk * a_stride + j];
-                s += bias[ob + i];
-                if (act == 1) s = s / (1.f + std::exp(-s));
-                c[(size_t)(ob + i) * m + m0 + j] = s;
+                __m512 v = _mm512_add_ps(acc[i], bs[i]);
+                if (act == 1) v = silu512(v);
+                _mm512_mask_storeu_ps(c + (size_t)(ob + i) * m + m0 + j, mask, v);
             }
         }
     }
@@ -247,14 +258,36 @@ static void conv_gemm_avx512(const float* __restrict w, const float* __restrict 
         }
     }
 
-    for (; j < mn; j++) {
-        for (int i = 0; i < oc; i++) {
-            const float* wp = w + (size_t)i * nk;
-            float s = 0.f;
-            for (int kk = 0; kk < nk; kk++) s += wp[kk] * src[koff[kk] + j];
-            s += bias[i];
-            if (act == 1) s = s / (1.f + std::exp(-s));
-            c[(size_t)i * m + j] = s;
+    if (j < mn) {
+        // Widths such as 40 and 20 leave an 8- or 4-lane tail after the 32/16-wide loops.
+        // Masked AVX-512 lets the implicit path handle them without the scalar tail that
+        // previously forced the entire 40x40/20x20 layers back to materialised im2col.
+        const int lanes = mn - j;
+        const __mmask16 mask = (__mmask16)((1u << lanes) - 1u);
+        int ob = 0;
+        for (; ob + 8 <= oc; ob += 8) {
+            __m512 acc[8];
+            for (int i = 0; i < 8; i++) acc[i] = _mm512_setzero_ps();
+            for (int kk = 0; kk < nk; kk++) {
+                const __m512 av = _mm512_maskz_loadu_ps(mask, src + koff[kk] + j);
+                for (int i = 0; i < 8; i++)
+                    acc[i] = _mm512_fmadd_ps(_mm512_set1_ps(w[(size_t)(ob + i) * nk + kk]), av, acc[i]);
+            }
+            for (int i = 0; i < 8; i++) {
+                const __m512 bb = _mm512_set1_ps(bias[ob + i]);
+                __m512 v = _mm512_add_ps(acc[i], bb);
+                if (act == 1) v = silu512(v);
+                _mm512_mask_storeu_ps(c + (size_t)(ob + i) * m + j, mask, v);
+            }
+        }
+        for (; ob < oc; ob++) {
+            __m512 acc0 = _mm512_setzero_ps();
+            const float* wp = w + (size_t)ob * nk;
+            for (int kk = 0; kk < nk; kk++)
+                acc0 = _mm512_fmadd_ps(_mm512_set1_ps(wp[kk]), _mm512_maskz_loadu_ps(mask, src + koff[kk] + j), acc0);
+            __m512 v = _mm512_add_ps(acc0, _mm512_set1_ps(bias[ob]));
+            if (act == 1) v = silu512(v);
+            _mm512_mask_storeu_ps(c + (size_t)ob * m + j, mask, v);
         }
     }
 }
@@ -405,7 +438,7 @@ static void matmul_rows_avx512(const float* a, const float* b, float* c, int M, 
 
 const CpuKernels& kernels_avx512() {
     static const CpuKernels k{"avx512", gemm_avx512, silu_inplace_avx512, conv_gemm_avx512, wino_in16_avx512,
-                              wino_out16_avx512, matmul_rows_avx512};
+                              wino_out16_avx512, matmul_rows_avx512, true};
     return k;
 }
 

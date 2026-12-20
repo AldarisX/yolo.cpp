@@ -43,6 +43,8 @@ struct CpuKernels {
     // Batched attention GEMM rows: C[i][j] = sum_k A[i][k] * B[k][j] for i in [i0, i1).
     // A/C are row-major [M,K]/[M,N], B is row-major [K,N]. nullptr => generic loop.
     void (*matmul_rows)(const float* a, const float* b, float* c, int M, int K, int N, int i0, int i1) = nullptr;
+    // True when gemm/conv_gemm use masked AVX-512 loads/stores for the sub-16 lane tail.
+    bool has_masked_tail = false;
 };
 
 // ISA variants (compiled in separate translation units with the matching target ISA)

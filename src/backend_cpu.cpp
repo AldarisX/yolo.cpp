@@ -737,7 +737,7 @@ private:
             // On Ryzen 9 9955HX (8 pinned physical cores) this beats the generic bounds-checked
             // gather on every model: 12-process ABBA medians improved by 1.064-1.134x across
             // yolo11n/s, yolo26n/s and yolov8n. The phase buffer also enables the implicit-GEMM
-            // stride-2 path for od.w % 16 == 0; narrower layers still use contiguous phase memcpy.
+            // stride-2 path; with AVX-512 masked tails it covers widths 40 and 20 as well.
             // Keep YOLO_S2XP=0 as a diagnostic opt-out.
             static const bool s2_on = [] {
                 const char* v = getenv("YOLO_S2XP");
@@ -803,23 +803,21 @@ private:
                 });
             }
             // Implicit GEMM: read the padded input through koff[] and never materialise A.
-            // Only where the tile is one whole output row (od.w % 16 == 0) so there is no
-            // scalar tail and no row-segment splitting. Measured: relaxing to od.w % 8 (which adds
+            // One tile is one whole output row, so no row-segment splitting is needed. Without
+            // masked tails this required od.w % 16 == 0; AVX-512 kernels now cover 40- and
+            // 20-wide rows too (8- and 4-lane masked tail), avoiding the scalar tail that an
+            // earlier YOLO_IG experiment hit. Non-AVX-512 ISAs keep the old multiple-of-16 rule.
             static const bool ig_off = [] {
                 const char* v = getenv("YOLO_IG");
                 return v && *v && *v == '0';
             }();
-            // the 40x40 layers) is far worse (v8n 15.9 -> 21.7 ms) because their 40 px rows leave
-            // 8 columns on the scalar tail.
+            static const bool ig_wide = [] {
+                const char* v = getenv("YOLO_IG_WIDE");
+                return !(v && *v && *v == '0');
+            }();
             const auto kin_ig = ig_off ? nullptr : kernels_->conv_gemm;
-            // The padded-row path below is opt-in: for od.w = 40 and 20 the 32-wide padding
-            // wastes 1.6x the j-lanes, which is roughly what the avoided im2col traffic costs.
-            // One tile == one whole output row, so A is never materialised. This needs
-            // od.w % 16 == 0: otherwise the kernel's j-tail goes scalar. A padded-row variant
-            // (write a 32-aligned row into a scratch, copy the valid columns out) was built and
-            // measured at +0.1% - the 1.6x padding waste on widths 40/20 cancels
-            // the im2col traffic it saves - so it was removed rather than kept behind a switch.
-            if (use_xp && kin_ig && a.groups == 1 && (od.w % 16) == 0) {
+            const bool masked_wide = kernels_->has_masked_tail && ig_wide;
+            if (use_xp && kin_ig && a.groups == 1 && ((od.w % 16) == 0 || (masked_wide && od.w >= 16))) {
                 koff_.resize((size_t)K);
                 for (int k = 0; k < K; k++) {
                     const int ci = k / (a.kh * a.kw);
@@ -842,7 +840,7 @@ private:
             // column-deinterleaved ([ic][row][phase][col]), so for a fixed output row ox maps
             // to consecutive elements of one phase: the tap kx lands in phase (kx & 1) at
             // column (kx >> 1), and output row oy advances by 2 virtual rows = 4*s2_nh.
-            if (!use_xp && use_s2 && kin_ig && a.groups == 1 && (od.w % 16) == 0) {
+            if (!use_xp && use_s2 && kin_ig && a.groups == 1 && ((od.w % 16) == 0 || (masked_wide && od.w >= 16))) {
                 const long long chstride = (long long)s2_rows * 2 * s2_nh;
                 koff_.resize((size_t)K);
                 for (int k = 0; k < K; k++) {

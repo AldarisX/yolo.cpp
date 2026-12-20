@@ -77,7 +77,7 @@ void test_gemm_and_conv(const CpuKernels& sse, const CpuKernels& avx2) {
     const int m = 80, m0 = 5;
     for (int act = 0; act <= 1; act++) {
         for (int oc : {1, 3, 6, 7, 13}) {
-            for (int mn : {1, 2, 3, 4, 7, 8, 9, 15, 31, 64}) {
+            for (int mn : {1, 2, 3, 4, 7, 8, 9, 15, 20, 31, 40, 64}) {
                 const int k = 11, stride = 64;
                 std::vector<float> w((size_t)oc * k), a((size_t)k * stride), bias((size_t)oc);
                 for (float& x : w) x = rng.next();
@@ -98,7 +98,7 @@ void test_gemm_and_conv(const CpuKernels& sse, const CpuKernels& avx2) {
     for (int k = 0; k < nk; k++) koff[(size_t)k] = k * stride;
     for (int act = 0; act <= 1; act++) {
         for (int oc : {1, 4, 7, 11}) {
-            for (int mn : {1, 3, 4, 7, 8, 15, 32}) {
+            for (int mn : {1, 3, 4, 7, 8, 15, 20, 31, 32, 40, 47}) {
                 std::vector<float> w((size_t)oc * nk), src((size_t)(nk - 1) * stride + 64), bias((size_t)oc);
                 for (float& x : w) x = rng.next();
                 for (float& x : src) x = rng.next();
@@ -215,6 +215,7 @@ int main() {
         const CpuKernels& sse = kernels_sse42();
         test_winograd(sse);
         if (detected.avx2) test_gemm_and_conv(sse, kernels_avx2());
+        if (detected.avx512) test_gemm_and_conv(sse, kernels_avx512());
         if (detected.avx512 && kernels_avx512().matmul_rows) test_matmul_avx512(kernels_avx512());
     } else {
         std::cerr << "SKIP: current CPU has no SSE4.2; simulated selection tests still ran\n";
