@@ -4,6 +4,7 @@ build-hip*/
 build-onednn*/
 build-vk/
 build-cpu/
+build-cpu-night/
 dist/
 *.egg-info/
 models/

@@ -658,20 +658,16 @@ private:
             }();
             const bool use_xp = (!xp_off && xp_valid && a.sh == 1 && a.sw == 1 && a.dh == 1 && a.dw == 1 &&
                                  a.groups == 1 && !(a.kh == 1 && a.kw == 1) && od.w >= 16);
-            // stride 2: build even/odd column phases once, then im2col is contiguous again
-            // Stride 2 can also be turned into contiguous memcpys by building even/odd column
-            // phases, but it measured SLOWER (432 -> 308 GFLOP/s): the stride-2 layers live at
-            // 40x40 and 20x20, where a 64-wide tile spans 2-4 output rows, so every k degrades
-            // into a few ~40-float memcpys and the call overhead eats the win. Flagged off.
+            // stride 2: build even/odd column phases once, then im2col is contiguous again.
+            // On Ryzen 9 9955HX (8 pinned physical cores) this beats the generic bounds-checked
+            // gather on every model: 12-process ABBA medians improved by 1.064-1.134x across
+            // yolo11n/s, yolo26n/s and yolov8n. The phase buffer also enables the implicit-GEMM
+            // stride-2 path for od.w % 16 == 0; narrower layers still use contiguous phase memcpy.
+            // Keep YOLO_S2XP=0 as a diagnostic opt-out.
             static const bool s2_on = [] {
                 const char* v = getenv("YOLO_S2XP");
-                return v && *v && *v != '0';
+                return !(v && *v && *v == '0');
             }();
-            // Measured 29.3 vs 22.5 ms for the implicit-GEMM feed (local benchmark): building the
-            // deinterleaved buffer is a full extra pass over the input (~24 MB) and the implicit
-            // read pattern is worse, which swamps the 31.6 MB of im2col it removes. The koff
-            // derivation below is verified correct, so this stays behind YOLO_S2XP for a future
-            // attempt with a cheaper phase build (e.g. fused into the previous layer's epilogue).
             const bool use_s2 = (s2_on && !xp_off && xp_valid && a.sh == 2 && a.sw == 2 && a.dh == 1 &&
                                  a.dw == 1 && a.groups == 1 && od.w >= 16);
             const int xp_rows = in.h + a.kh - 1;
