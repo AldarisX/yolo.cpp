@@ -48,6 +48,8 @@ struct CpuKernels {
     // Stride-2 row preparation: pe[0]=po[0]=0, then even/odd input columns for i>=1,
     // zero-filled outside iw through nh entries. nullptr => scalar reference loop.
     void (*deinterleave_row)(const float* src, int iw, float* pe, float* po, int nh) = nullptr;
+    // Depthwise 3x3 stride-1 pad-1 channel: x/w/bias -> y, y shape [H][W].
+    void (*dw3x3_channel)(const float* x, const float* w9, float bias, float* y, int H, int W, int act) = nullptr;
 };
 
 // ISA variants (compiled in separate translation units with the matching target ISA)

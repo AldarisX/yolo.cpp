@@ -465,9 +465,79 @@ static void deinterleave_row_avx512(const float* src, int iw, float* pe, float* 
     for (int i = 1 + entries; i < nh; i++) pe[i] = po[i] = 0.f;
 }
 
+// Depthwise 3x3, stride 1, padding 1. Keep the scalar reference's tap order and separate
+// multiply/add (so act=0 is bitwise identical), but evaluate 16 horizontal outputs at once.
+template <bool FULL>
+static inline __m512 dw3x3_vec(const float* r0, const float* r1, const float* r2, int x, const float* w,
+                               float bias, __mmask16 mask) {
+    auto ld = [&](const float* p) -> __m512 {
+        return FULL ? _mm512_loadu_ps(p) : _mm512_maskz_loadu_ps(mask, p);
+    };
+    __m512 acc = _mm512_set1_ps(bias);
+    if (r0) {
+        acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_set1_ps(w[0]), ld(r0 + x - 1)));
+        acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_set1_ps(w[1]), ld(r0 + x)));
+        acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_set1_ps(w[2]), ld(r0 + x + 1)));
+    }
+    if (r1) {
+        acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_set1_ps(w[3]), ld(r1 + x - 1)));
+        acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_set1_ps(w[4]), ld(r1 + x)));
+        acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_set1_ps(w[5]), ld(r1 + x + 1)));
+    }
+    if (r2) {
+        acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_set1_ps(w[6]), ld(r2 + x - 1)));
+        acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_set1_ps(w[7]), ld(r2 + x)));
+        acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_set1_ps(w[8]), ld(r2 + x + 1)));
+    }
+    return acc;
+}
+
+static void dw3x3_channel_avx512(const float* x, const float* w9, float bias, float* y, int H, int W, int act) {
+    auto scalar_pixel = [&](const float* r0, const float* r1, const float* r2, int ox) -> float {
+        float s = bias;
+        const float* rows[3] = {r0, r1, r2};
+        for (int ky = 0; ky < 3; ky++) {
+            if (!rows[ky]) continue;
+            const float* row = rows[ky];
+            for (int kx = 0; kx < 3; kx++) {
+                const int ix = ox + kx - 1;
+                if (ix >= 0 && ix < W) s += row[ix] * w9[ky * 3 + kx];
+            }
+        }
+        if (act == 1) s = s / (1.f + std::exp(-s));
+        return s;
+    };
+    for (int oy = 0; oy < H; oy++) {
+        const float* r0 = oy > 0 ? x + (size_t)(oy - 1) * W : nullptr;
+        const float* r1 = x + (size_t)oy * W;
+        const float* r2 = oy + 1 < H ? x + (size_t)(oy + 1) * W : nullptr;
+        float* dst = y + (size_t)oy * W;
+        if (W < 3) {
+            for (int ox = 0; ox < W; ox++) dst[ox] = scalar_pixel(r0, r1, r2, ox);
+            continue;
+        }
+        dst[0] = scalar_pixel(r0, r1, r2, 0);
+        int ox = 1;
+        for (; ox + 16 <= W - 1; ox += 16) {
+            __m512 v = dw3x3_vec<true>(r0, r1, r2, ox, w9, bias, (__mmask16)0xffff);
+            if (act == 1) v = silu512(v);
+            _mm512_storeu_ps(dst + ox, v);
+        }
+        if (ox < W - 1) {
+            const int lanes = W - 1 - ox;
+            const __mmask16 mask = (__mmask16)((1u << lanes) - 1u);
+            __m512 v = dw3x3_vec<false>(r0, r1, r2, ox, w9, bias, mask);
+            if (act == 1) v = silu512(v);
+            _mm512_mask_storeu_ps(dst + ox, mask, v);
+        }
+        dst[W - 1] = scalar_pixel(r0, r1, r2, W - 1);
+    }
+}
+
 const CpuKernels& kernels_avx512() {
     static const CpuKernels k{"avx512", gemm_avx512, silu_inplace_avx512, conv_gemm_avx512, wino_in16_avx512,
-                              wino_out16_avx512, matmul_rows_avx512, true, deinterleave_row_avx512};
+                              wino_out16_avx512, matmul_rows_avx512, true, deinterleave_row_avx512,
+                              dw3x3_channel_avx512};
     return k;
 }
 

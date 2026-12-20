@@ -205,6 +205,41 @@ void test_deinterleave_avx512(const CpuKernels& k) {
     }
 }
 
+void test_dw3x3_avx512(const CpuKernels& k) {
+    Rng rng;
+    for (int H : {1, 2, 3, 5, 20, 40, 80}) {
+        for (int W : {1, 2, 3, 15, 16, 17, 20, 31, 40, 80}) {
+            for (int act = 0; act <= 1; act++) {
+                std::vector<float> x((size_t)H * W), w(9), y((size_t)H * W), ref((size_t)H * W);
+                for (float& v : x) v = rng.next();
+                for (float& v : w) v = rng.next() * 0.5f;
+                const float bias = rng.next();
+                k.dw3x3_channel(x.data(), w.data(), bias, y.data(), H, W, act);
+                for (int oy = 0; oy < H; oy++)
+                    for (int ox = 0; ox < W; ox++) {
+                        float s = bias;
+                        for (int ky = 0; ky < 3; ky++) {
+                            const int iy = oy + ky - 1;
+                            if (iy < 0 || iy >= H) continue;
+                            for (int kx = 0; kx < 3; kx++) {
+                                const int ix = ox + kx - 1;
+                                if (ix < 0 || ix >= W) continue;
+                                s += x[(size_t)iy * W + ix] * w[ky * 3 + kx];
+                            }
+                        }
+                        if (act == 1) s = s / (1.f + std::exp(-s));
+                        ref[(size_t)oy * W + ox] = s;
+                    }
+                const float d = max_diff(y, ref);
+                if (act == 0)
+                    check(d == 0.f, "AVX-512 depthwise act=0 bitwise H=" + std::to_string(H) + " W=" + std::to_string(W));
+                else
+                    check(d < 2e-5f, "AVX-512 depthwise act=1 close H=" + std::to_string(H) + " W=" + std::to_string(W));
+            }
+        }
+    }
+}
+
 void test_winograd(const CpuKernels& sse) {
     Rng rng;
     const int iw = 80;
@@ -239,6 +274,7 @@ int main() {
         if (detected.avx512) test_gemm_and_conv(sse, kernels_avx512());
         if (detected.avx512 && kernels_avx512().matmul_rows) test_matmul_avx512(kernels_avx512());
         if (detected.avx512 && kernels_avx512().deinterleave_row) test_deinterleave_avx512(kernels_avx512());
+        if (detected.avx512 && kernels_avx512().dw3x3_channel) test_dw3x3_avx512(kernels_avx512());
     } else {
         std::cerr << "SKIP: current CPU has no SSE4.2; simulated selection tests still ran\n";
     }

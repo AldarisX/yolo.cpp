@@ -660,6 +660,16 @@ private:
             const int C = od.c;
             const int nch = std::max(1, std::min(pool_->size(), C));
             const int per = (C + nch - 1) / nch;
+            if (a.kh == 3 && a.kw == 3 && a.sh == 1 && a.sw == 1 && a.ph == 1 && a.pw == 1 &&
+                a.dh == 1 && a.dw == 1 && kernels_->dw3x3_channel) {
+                par(nch, [&](int q) {
+                    const int c0 = q * per, c1 = std::min(C, c0 + per);
+                    for (int c = c0; c < c1; c++)
+                        kernels_->dw3x3_channel(X + (size_t)c * in.h * in.w, W + (size_t)c * 9, B[c],
+                                                Y + (size_t)c * M, in.h, in.w, a.act);
+                });
+                return;
+            }
             par(nch, [&](int q) {
                 const int c0 = q * per;
                 const int c1 = std::min(C, c0 + per);
