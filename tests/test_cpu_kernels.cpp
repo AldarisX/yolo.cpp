@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
@@ -184,6 +185,26 @@ void test_matmul_avx512(const CpuKernels& k) {
     }
 }
 
+void test_deinterleave_avx512(const CpuKernels& k) {
+    Rng rng;
+    for (int iw : {1, 2, 3, 5, 20, 31, 32, 33, 40, 80, 160, 320}) {
+        for (int nh : {1, 2, 3, 12, 42, 100, 180}) {
+            std::vector<float> src((size_t)iw), pe((size_t)nh, 7.f), po((size_t)nh, 7.f);
+            std::vector<float> re((size_t)nh, 7.f), ro((size_t)nh, 7.f);
+            for (float& x : src) x = rng.next();
+            k.deinterleave_row(src.data(), iw, pe.data(), po.data(), nh);
+            for (int i = 0; i < nh; i++) {
+                const int ce = 2 * (i - 1), co = ce + 1;
+                re[(size_t)i] = (ce >= 0 && ce < iw) ? src[(size_t)ce] : 0.f;
+                ro[(size_t)i] = (co >= 0 && co < iw) ? src[(size_t)co] : 0.f;
+            }
+            check(std::memcmp(pe.data(), re.data(), sizeof(float) * (size_t)nh) == 0 &&
+                      std::memcmp(po.data(), ro.data(), sizeof(float) * (size_t)nh) == 0,
+                  "AVX-512 deinterleave matches reference iw=" + std::to_string(iw) + " nh=" + std::to_string(nh));
+        }
+    }
+}
+
 void test_winograd(const CpuKernels& sse) {
     Rng rng;
     const int iw = 80;
@@ -217,6 +238,7 @@ int main() {
         if (detected.avx2) test_gemm_and_conv(sse, kernels_avx2());
         if (detected.avx512) test_gemm_and_conv(sse, kernels_avx512());
         if (detected.avx512 && kernels_avx512().matmul_rows) test_matmul_avx512(kernels_avx512());
+        if (detected.avx512 && kernels_avx512().deinterleave_row) test_deinterleave_avx512(kernels_avx512());
     } else {
         std::cerr << "SKIP: current CPU has no SSE4.2; simulated selection tests still ran\n";
     }

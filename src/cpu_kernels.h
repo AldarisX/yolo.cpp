@@ -45,6 +45,9 @@ struct CpuKernels {
     void (*matmul_rows)(const float* a, const float* b, float* c, int M, int K, int N, int i0, int i1) = nullptr;
     // True when gemm/conv_gemm use masked AVX-512 loads/stores for the sub-16 lane tail.
     bool has_masked_tail = false;
+    // Stride-2 row preparation: pe[0]=po[0]=0, then even/odd input columns for i>=1,
+    // zero-filled outside iw through nh entries. nullptr => scalar reference loop.
+    void (*deinterleave_row)(const float* src, int iw, float* pe, float* po, int nh) = nullptr;
 };
 
 // ISA variants (compiled in separate translation units with the matching target ISA)

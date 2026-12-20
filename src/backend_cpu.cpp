@@ -791,12 +791,16 @@ private:
                                 continue;
                             }
                             const float* row = src + (size_t)iy * in.w;
-                            // one pass over the half-row; the two bounds tests only matter at
-                            // the two ends and cost far less than the 9x im2col they replace
-                            for (int i = 0; i < s2_nh; i++) {
-                                const int ce = 2 * (i - 1), co = ce + 1;
-                                pe[i] = (ce >= 0 && ce < in.w) ? row[ce] : 0.f;
-                                po[i] = (co >= 0 && co < in.w) ? row[co] : 0.f;
+                            if (kernels_->deinterleave_row) {
+                                kernels_->deinterleave_row(row, in.w, pe, po, s2_nh);
+                            } else {
+                                // one pass over the half-row; the two bounds tests only matter at
+                                // the two ends and cost far less than the 9x im2col they replace
+                                for (int i = 0; i < s2_nh; i++) {
+                                    const int ce = 2 * (i - 1), co = ce + 1;
+                                    pe[i] = (ce >= 0 && ce < in.w) ? row[ce] : 0.f;
+                                    po[i] = (co >= 0 && co < in.w) ? row[co] : 0.f;
+                                }
                             }
                         }
                     }

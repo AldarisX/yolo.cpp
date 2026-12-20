@@ -6,6 +6,7 @@
 #endif
 #include <immintrin.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -436,9 +437,37 @@ static void matmul_rows_avx512(const float* a, const float* b, float* c, int M, 
     }
 }
 
+static void deinterleave_row_avx512(const float* src, int iw, float* pe, float* po, int nh) {
+    if (nh <= 0) return;
+    pe[0] = 0.f;
+    po[0] = 0.f;
+    const int entries = std::min((iw + 1) / 2, nh - 1);  // i = 1..entries may contain data
+    const int full_pairs = std::min(iw / 2, entries);
+    const __m512i ev = _mm512_set_epi32(30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i od = _mm512_set_epi32(31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1);
+    int p = 0;
+    for (; p + 16 <= full_pairs; p += 16) {
+        const float* s = src + 2 * p;
+        const __m512 lo = _mm512_loadu_ps(s);
+        const __m512 hi = _mm512_loadu_ps(s + 16);
+        _mm512_storeu_ps(pe + 1 + p, _mm512_permutex2var_ps(lo, ev, hi));
+        _mm512_storeu_ps(po + 1 + p, _mm512_permutex2var_ps(lo, od, hi));
+    }
+    for (; p < full_pairs; p++) {
+        pe[1 + p] = src[2 * p];
+        po[1 + p] = src[2 * p + 1];
+    }
+    // An odd input width has one final even sample without a partner.
+    if (entries > full_pairs) {
+        pe[1 + full_pairs] = src[2 * full_pairs];
+        po[1 + full_pairs] = 0.f;
+    }
+    for (int i = 1 + entries; i < nh; i++) pe[i] = po[i] = 0.f;
+}
+
 const CpuKernels& kernels_avx512() {
     static const CpuKernels k{"avx512", gemm_avx512, silu_inplace_avx512, conv_gemm_avx512, wino_in16_avx512,
-                              wino_out16_avx512, matmul_rows_avx512, true};
+                              wino_out16_avx512, matmul_rows_avx512, true, deinterleave_row_avx512};
     return k;
 }
 
