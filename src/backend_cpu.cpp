@@ -1250,6 +1250,24 @@ private:
         const int batch = da.n * da.c;
         const int M = da.h, K = da.w, N = db.w;
         const int64_t sa = (int64_t)M * K, sb = (int64_t)K * N, sc = (int64_t)M * N;
+        if (kernels_->matmul_rows) {
+            // 8x32 AVX-512 row tile; each chunk owns a contiguous range of row blocks so the
+            // pool's atomic task counter is touched only a few times per MatMul.
+            const int row_blocks = (M + 7) / 8;
+            const int total = batch * row_blocks;
+            const int nchunk = std::min(total, pool_->size());
+            par(nchunk, [&](int c) {
+                const int t0 = total * c / nchunk, t1 = total * (c + 1) / nchunk;
+                for (int t = t0; t < t1; t++) {
+                    const int b = t / row_blocks;
+                    const int i0 = (t % row_blocks) * 8;
+                    const int i1 = std::min(M, i0 + 8);
+                    kernels_->matmul_rows(A + (int64_t)b * sa, B + (int64_t)b * sb, C + (int64_t)b * sc, M, K, N,
+                                          i0, i1);
+                }
+            });
+            return;
+        }
         // 4x16 register tiling: the B row-block is shared by 4 rows and C stays in registers
         const int tiles_per_batch = (M + 3) / 4;
         const int total_tiles = batch * tiles_per_batch;

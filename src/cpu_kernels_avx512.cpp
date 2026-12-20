@@ -331,9 +331,81 @@ static void wino_out16_avx512(const float* m, long long pstride, long long t, fl
     }
 }
 
+// Row-major attention GEMM. The scalar backend uses separate multiply/add (SSE2 has no FMA),
+// so keep the same rounding here instead of contracting to FMA: the result is bitwise equal
+// to the previous reference implementation while processing 8 rows x 32 columns per tile.
+template <int NR>
+static inline void matmul_rows_fixed(const float* __restrict a, const float* __restrict b, float* __restrict c,
+                                     int K, int N, int i0) {
+    int j = 0;
+    for (; j + 32 <= N; j += 32) {
+        __m512 c0[NR], c1[NR];
+        for (int r = 0; r < NR; r++) c0[r] = c1[r] = _mm512_setzero_ps();
+        for (int kk = 0; kk < K; kk++) {
+            const float* brow = b + (size_t)kk * N + j;
+            const __m512 b0 = _mm512_loadu_ps(brow);
+            const __m512 b1 = _mm512_loadu_ps(brow + 16);
+            for (int r = 0; r < NR; r++) {
+                const __m512 av = _mm512_set1_ps(a[(size_t)(i0 + r) * K + kk]);
+                c0[r] = _mm512_add_ps(c0[r], _mm512_mul_ps(av, b0));
+                c1[r] = _mm512_add_ps(c1[r], _mm512_mul_ps(av, b1));
+            }
+        }
+        for (int r = 0; r < NR; r++) {
+            float* crow = c + (size_t)(i0 + r) * N + j;
+            _mm512_storeu_ps(crow, c0[r]);
+            _mm512_storeu_ps(crow + 16, c1[r]);
+        }
+    }
+    for (; j + 16 <= N; j += 16) {
+        __m512 acc[NR];
+        for (int r = 0; r < NR; r++) acc[r] = _mm512_setzero_ps();
+        for (int kk = 0; kk < K; kk++) {
+            const __m512 bv = _mm512_loadu_ps(b + (size_t)kk * N + j);
+            for (int r = 0; r < NR; r++) {
+                const __m512 av = _mm512_set1_ps(a[(size_t)(i0 + r) * K + kk]);
+                acc[r] = _mm512_add_ps(acc[r], _mm512_mul_ps(av, bv));
+            }
+        }
+        for (int r = 0; r < NR; r++) _mm512_storeu_ps(c + (size_t)(i0 + r) * N + j, acc[r]);
+    }
+    if (j < N) {
+        const int lanes = N - j;
+        const __mmask16 mask = (__mmask16)((1u << lanes) - 1u);
+        __m512 acc[NR];
+        for (int r = 0; r < NR; r++) acc[r] = _mm512_setzero_ps();
+        for (int kk = 0; kk < K; kk++) {
+            const __m512 bv = _mm512_maskz_loadu_ps(mask, b + (size_t)kk * N + j);
+            for (int r = 0; r < NR; r++) {
+                const __m512 av = _mm512_set1_ps(a[(size_t)(i0 + r) * K + kk]);
+                acc[r] = _mm512_add_ps(acc[r], _mm512_mul_ps(av, bv));
+            }
+        }
+        for (int r = 0; r < NR; r++)
+            _mm512_mask_storeu_ps(c + (size_t)(i0 + r) * N + j, mask, acc[r]);
+    }
+}
+
+static void matmul_rows_avx512(const float* a, const float* b, float* c, int M, int K, int N, int i0, int i1) {
+    (void)M;
+    for (int i = i0; i < i1; i += 8) {
+        const int nr = (i1 - i) < 8 ? (i1 - i) : 8;
+        switch (nr) {
+            case 1: matmul_rows_fixed<1>(a, b, c, K, N, i); break;
+            case 2: matmul_rows_fixed<2>(a, b, c, K, N, i); break;
+            case 3: matmul_rows_fixed<3>(a, b, c, K, N, i); break;
+            case 4: matmul_rows_fixed<4>(a, b, c, K, N, i); break;
+            case 5: matmul_rows_fixed<5>(a, b, c, K, N, i); break;
+            case 6: matmul_rows_fixed<6>(a, b, c, K, N, i); break;
+            case 7: matmul_rows_fixed<7>(a, b, c, K, N, i); break;
+            default: matmul_rows_fixed<8>(a, b, c, K, N, i); break;
+        }
+    }
+}
+
 const CpuKernels& kernels_avx512() {
     static const CpuKernels k{"avx512", gemm_avx512, silu_inplace_avx512, conv_gemm_avx512, wino_in16_avx512,
-                              wino_out16_avx512};
+                              wino_out16_avx512, matmul_rows_avx512};
     return k;
 }
 

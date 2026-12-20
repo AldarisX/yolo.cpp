@@ -160,6 +160,30 @@ void wino_out_ref(const float* m, long long pstride, long long t, float* y, long
     }
 }
 
+void test_matmul_avx512(const CpuKernels& k) {
+    Rng rng;
+    for (int M : {1, 3, 7, 8, 9, 17}) {
+        for (int K : {1, 5, 32}) {
+            for (int N : {1, 7, 15, 16, 17, 31, 32, 33, 40, 65}) {
+                std::vector<float> a((size_t)M * K), b((size_t)K * N), c((size_t)M * N, 0.f),
+                    ref((size_t)M * N, 0.f);
+                for (float& x : a) x = rng.next();
+                for (float& x : b) x = rng.next();
+                k.matmul_rows(a.data(), b.data(), c.data(), M, K, N, 0, M);
+                for (int i = 0; i < M; i++)
+                    for (int j = 0; j < N; j++) {
+                        float s = 0.f;
+                        for (int kk = 0; kk < K; kk++) s += a[(size_t)i * K + kk] * b[(size_t)kk * N + j];
+                        ref[(size_t)i * N + j] = s;
+                    }
+                check(max_diff(c, ref) < 1e-5f,
+                      "AVX-512 matmul rows matches reference M=" + std::to_string(M) + " K=" + std::to_string(K) +
+                          " N=" + std::to_string(N));
+            }
+        }
+    }
+}
+
 void test_winograd(const CpuKernels& sse) {
     Rng rng;
     const int iw = 80;
@@ -191,6 +215,7 @@ int main() {
         const CpuKernels& sse = kernels_sse42();
         test_winograd(sse);
         if (detected.avx2) test_gemm_and_conv(sse, kernels_avx2());
+        if (detected.avx512 && kernels_avx512().matmul_rows) test_matmul_avx512(kernels_avx512());
     } else {
         std::cerr << "SKIP: current CPU has no SSE4.2; simulated selection tests still ran\n";
     }

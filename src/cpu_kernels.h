@@ -40,6 +40,9 @@ struct CpuKernels {
     // interleaved pixels of two output rows (y and y+ow) starting at y[0].
     void (*wino_out16)(const float* m, long long pstride, long long t, float* y, long long ow,
                        float bias) = nullptr;
+    // Batched attention GEMM rows: C[i][j] = sum_k A[i][k] * B[k][j] for i in [i0, i1).
+    // A/C are row-major [M,K]/[M,N], B is row-major [K,N]. nullptr => generic loop.
+    void (*matmul_rows)(const float* a, const float* b, float* c, int M, int K, int N, int i0, int i1) = nullptr;
 };
 
 // ISA variants (compiled in separate translation units with the matching target ISA)
