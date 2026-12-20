@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -12,10 +13,58 @@
 #include <cstring>
 #include <functional>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sched.h>
+#endif
+
 namespace yolo {
+
+namespace {
+
+uint64_t parse_cpu_mask(const char* text, bool& ok) {
+    ok = false;
+    if (!text || !*text) return 0;
+    char* end = nullptr;
+    errno = 0;
+    unsigned long long value = std::strtoull(text, &end, 0);
+    if (errno != 0 || end == text || *end != '\0') {
+        errno = 0;
+        value = std::strtoull(text, &end, 16);
+    }
+    if (errno != 0 || end == text || *end != '\0' || value == 0) return 0;
+    ok = true;
+    return (uint64_t)value;
+}
+
+void apply_cpu_mask(uint64_t mask) {
+#if defined(_WIN32)
+    if (!SetProcessAffinityMask(GetCurrentProcess(), (DWORD_PTR)mask)) {
+        const DWORD err = GetLastError();
+        throw std::runtime_error(strfmt("YOLO_CPU_MASK=0x%llx rejected by Windows (error %lu)",
+                                        (unsigned long long)mask, (unsigned long)err));
+    }
+#else
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int i = 0; i < 64; ++i)
+        if (mask & (uint64_t(1) << i)) CPU_SET(i, &set);
+    if (sched_setaffinity(0, sizeof(set), &set) != 0)
+        throw std::runtime_error(strfmt("YOLO_CPU_MASK=0x%llx rejected by sched_setaffinity",
+                                        (unsigned long long)mask));
+#endif
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------- thread pool
 // Every worker joins every job and increments `done_` exactly once; the caller
@@ -149,15 +198,41 @@ static void transpose_generic_fallback(const float* x, float* y, const int64_t d
 // A is the im2col matrix in [K][M] layout, W is [OC][K] (natural conv layout).
 class CpuBackend : public Backend {
 public:
-    explicit CpuBackend(int threads, int cpu_target)
-        : kernels_(&cpu_select_kernels(cpu_target)),
-          pool_(std::make_unique<Pool>(threads > 0 ? threads : (int)std::thread::hardware_concurrency())) {}
+    explicit CpuBackend(int threads, int cpu_target) : kernels_(&cpu_select_kernels(cpu_target)) {
+        int nthreads = threads > 0 ? threads : (int)std::thread::hardware_concurrency();
+        if (nthreads <= 0) nthreads = 1;
+        const char* mask_text = getenv("YOLO_CPU_MASK");
+        if (mask_text && *mask_text) {
+            bool ok = false;
+            const uint64_t mask = parse_cpu_mask(mask_text, ok);
+            if (!ok) throw std::runtime_error(strfmt("invalid YOLO_CPU_MASK='%s'", mask_text));
+            apply_cpu_mask(mask);
+            cpu_mask_ = mask_text;
+            // An explicit pool size always wins. With no --threads, size the pool to the
+            // number of allowed CPUs instead of oversubscribing a deliberately narrowed mask.
+            if (threads <= 0) {
+#if defined(_MSC_VER)
+                // MSVC has no __builtin_popcountll; use a short parallel bit count.
+                unsigned long long v = mask;
+                v = v - ((v >> 1) & 0x5555555555555555ULL);
+                v = (v & 0x3333333333333333ULL) + ((v >> 2) & 0x3333333333333333ULL);
+                v = (v + (v >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+                const int bits = (int)((v * 0x0101010101010101ULL) >> 56);
+#else
+                const int bits = __builtin_popcountll((unsigned long long)mask);
+#endif
+                nthreads = std::min(nthreads, std::max(1, bits));
+            }
+        }
+        pool_ = std::make_unique<Pool>(nthreads);
+    }
 
     const char* name() const override { return name_.c_str(); }
 
     void prepare(Model& m) override {
         model_ = &m;
         name_ = std::string("cpu (") + kernels_->name + ", " + cpu_isa_report() + ", fp32)";
+        if (!cpu_mask_.empty()) name_ += ", cpu-mask=" + cpu_mask_ + strfmt(", %d threads", pool_->size());
         if (getenv("YOLO_INFO")) fprintf(stderr, "cpu isa: %s -> kernels: %s\n", cpu_isa_report().c_str(), kernels_->name);
         if (m.meta.fp16)
             fprintf(stderr, "note: cpu backend has no fp16 storage; running fp32 (--fp16 is for onednn/hip/vulkan)\n");
@@ -1233,6 +1308,7 @@ private:
     const CpuKernels* kernels_ = nullptr;
     std::unique_ptr<Pool> pool_;
     std::string name_ = "cpu";
+    std::string cpu_mask_;
     std::vector<std::vector<float>> act_;  // per-tensor activations, owned by this backend
     std::vector<float> col_;
     std::vector<float> xp_;   // padded input rows (im2col without bounds checks)

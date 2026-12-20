@@ -27,7 +27,7 @@ static void usage() {
         "  --vk-device <n|name>    pick the Vulkan device by index or name substring\n"
         "  --list-devices          list the Vulkan devices and exit\n"
         "  --threads <n>           CPU threads (built-in CPU default: hardware concurrency)\n"
-        "  --cpu-mask <hex|dec>    oneDNN CPU affinity mask; overrides oneDNN --threads\n"
+        "  --cpu-mask <hex|dec>    CPU affinity mask (built-in CPU + oneDNN; built-in defaults threads to mask)\n"
         "  --conf <f>              confidence threshold (default 0.25)\n"
         "  --iou <f>               NMS IoU threshold (default 0.45)\n"
         "  --max <n>               max detections to print (default 20)\n"
