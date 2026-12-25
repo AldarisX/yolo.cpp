@@ -17,7 +17,13 @@ for r in results:
 
 ## 安装环境
 
-推荐使用 uv：
+Windows 预编译 wheel 由 GitHub Actions 为 Python 3.10、3.11、3.12、3.13 构建，包含 **CPU + Vulkan** 后端（不含 HIP）。版本号由 Git 标签决定（例如 `v0.0.1` 对应 `0.0.1`），`main` 上未打标签的构建使用下一个开发版本；每次更新 `main` 会刷新 GitHub Releases 中的 `latest`，推送 `v*` 标签时另建版本 Release。下载对应的 `win_amd64` wheel 后直接安装：
+
+```powershell
+uv pip install --python .venv\Scripts\python.exe .\yolocpp-0.0.1-cp312-cp312-win_amd64.whl
+```
+
+该 wheel 运行时需要系统提供 `vulkan-1.dll`（通常随显卡驱动安装）。开发环境推荐使用 uv：
 
 ```powershell
 uv venv --python 3.12 .venv
@@ -68,6 +74,8 @@ build\Release\yolocpp.dll
 | `cpu_mask` | `None` | 仅 oneDNN：`int` 或 hex/dec 字符串，临时设置 `YOLO_CPU_MASK`，绑定进程亲和性并按掩码位数覆盖线程数 |
 
 设备在后端创建 `YOLO` 对象时绑定；`device=-1` 表示自动选择。
+
+同一个 YOLO 实例内置实例级锁：多个线程并发调用 predict() 时会依次进入原生推理句柄，避免同时访问同一份输入、scratch 和输出缓冲。不同 YOLO 实例各有独立锁，互不阻塞。
 
 ```python
 import yolocpp
@@ -185,16 +193,13 @@ with YOLO("models/yolov8n.pt", backend="cpu") as model:
 
 ## DLL 查找
 
-顺序：
+从 wheel 安装时，`yolocpp.dll` 已位于 `yolocpp` 包目录中，不需要额外设置路径。从源码运行时按以下顺序查找：
 
 1. `YOLO_CPP_DLL`
-2. 模块所在目录
-3. `<repo>/build/Release`
-4. `<repo>/build`
-5. `<repo>/build-hip/Release`
-6. `<repo>/build-hip`
-7. `<repo>/build-hip-104/Release`
-8. `./build/Release`
+2. `yolocpp` 包安装目录
+3. 仓库根目录下的 `build/Release`、`build-ci/Release`、`build-vk/Release` 及对应 `build` 目录
+4. `build-hip/Release`、`build-hip`、`build-hip-104/Release`
+5. `./build/Release`、`./build-vk/Release`
 
 HIP 构建额外需要 ROCm DLL 搜索路径：
 

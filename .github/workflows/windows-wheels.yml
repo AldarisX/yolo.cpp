@@ -1,0 +1,200 @@
+name: Windows Python wheels
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: windows-wheels-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Build CPU + Vulkan DLL
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install vulkan-sdk --version=1.4.363 --no-progress -y
+          $sdk = Get-ChildItem 'C:\VulkanSDK' -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $sdk) { throw 'Vulkan SDK installation directory was not found' }
+          "VULKAN_SDK=$($sdk.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "VULKAN_SDK=$($sdk.FullName)"
+
+      - name: Build yolocpp.dll with CPU and Vulkan
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Static CRT keeps the wheel independent of VC++ redistributable DLLs.
+          $cmakeArgs = @(
+            '-S', '.', '-B', 'build-ci',
+            '-DYOLO_BACKENDS=cpu;vulkan',
+            "-DYOLO_VULKAN_SDK=$env:VULKAN_SDK",
+            '-DYOLO_COPY_DEPS=OFF',
+            '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'
+          )
+          cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-ci --config Release --target yolo_capi --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cache = Get-Content build-ci\CMakeCache.txt -Raw
+          if ($cache -notmatch 'YOLO_BACKENDS:STRING=cpu;vulkan') {
+            throw 'Unexpected YOLO_BACKENDS in CMakeCache.txt'
+          }
+
+      - name: Collect native artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dll = Get-ChildItem build-ci -Recurse -Filter yolocpp.dll | Select-Object -First 1
+          if (-not $dll) { throw 'yolocpp.dll was not built' }
+          New-Item -ItemType Directory -Force native-artifact | Out-Null
+          Copy-Item $dll.FullName native-artifact\yolocpp.dll
+          $loader = Join-Path $env:WINDIR 'System32\vulkan-1.dll'
+          if (-not (Test-Path $loader)) { throw 'Vulkan loader not found after SDK installation' }
+          Copy-Item $loader native-artifact\vulkan-1.dll
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: yolocpp-windows-native
+          path: native-artifact/
+          if-no-files-found: error
+
+  wheels:
+    name: Python ${{ matrix.python-version }} wheel
+    needs: native
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: yolocpp-windows-native
+          path: native
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.11.24"
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+          cache-dependency-glob: "python/pyproject.toml"
+
+      - name: Build, test and package
+        shell: pwsh
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          uv python install $env:PYTHON_VERSION
+          uv venv --python $env:PYTHON_VERSION .venv-ci
+          uv pip install --python .venv-ci\Scripts\python.exe numpy
+
+          Copy-Item native\yolocpp.dll python\yolocpp\yolocpp.dll -Force
+          .\.venv-ci\Scripts\python.exe -m unittest tests.test_yolocpp -v
+
+          uv build --wheel --python .venv-ci\Scripts\python.exe --out-dir dist python
+
+          $wheel = Get-ChildItem dist\*.whl | Select-Object -First 1
+          if (-not $wheel) { throw 'wheel was not produced' }
+          Write-Host "built wheel: $($wheel.Name)"
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $expected = "yolocpp-$($env:GITHUB_REF_NAME.Substring(1))-"
+            if (-not $wheel.Name.StartsWith($expected)) {
+              throw "Wheel version does not match tag ${env:GITHUB_REF_NAME}: $($wheel.Name)"
+            }
+          }
+
+          uv venv --python $env:PYTHON_VERSION .venv-wheel
+          uv pip install --python .venv-wheel\Scripts\python.exe $wheel.FullName
+
+          $env:YOLO_CPP_DLL_DIRS = (Resolve-Path native).Path
+          .\.venv-wheel\Scripts\python.exe -c "import pathlib, yolocpp; p=pathlib.Path(yolocpp._find_dll()); assert p.is_file(), p; yolocpp._lib(); devices=yolocpp.list_devices(include_cpu=True); assert sum(d.backend == 'cpu' for d in devices) == 3, devices; print('wheel smoke OK:', p)"
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: yolocpp-windows-py${{ matrix.python-version }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  release_latest:
+    name: Update latest Windows wheels release
+    if: github.ref == 'refs/heads/main'
+    needs: wheels
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: yolocpp-windows-py*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create or update latest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="latest"
+          title="Windows Python wheels (latest)"
+          notes="Automated CPU + Vulkan wheels (no HIP) for Windows Python 3.10-3.13. Built from ${GITHUB_SHA}."
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' |
+              while IFS= read -r asset; do
+                case "$asset" in
+                  *.whl) gh release delete-asset "$tag" "$asset" --repo "$GITHUB_REPOSITORY" --yes ;;
+                esac
+              done
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "$title" --notes "$notes"
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$title" --notes "$notes"
+          fi
+          gh release upload "$tag" release-assets/*.whl --repo "$GITHUB_REPOSITORY" --clobber
+
+  release_tag:
+    name: Publish versioned GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: wheels
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: yolocpp-windows-py*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Attach wheels to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --generate-notes --verify-tag
+          fi
+          gh release upload "$tag" release-assets/*.whl --repo "$GITHUB_REPOSITORY" --clobber

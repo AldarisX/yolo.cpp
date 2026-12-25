@@ -1,8 +1,11 @@
 build/
+build-ci*/
 build-hip*/
 build-onednn*/
 build-vk/
 build-cpu/
+dist/
+*.egg-info/
 models/
 *.obj
 *.exe

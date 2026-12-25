@@ -19,13 +19,19 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+import threading
+from importlib.metadata import PackageNotFoundError, version as _package_version
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 import numpy as np
 
 __all__ = ["YOLO", "Results", "Boxes", "DeviceInfo", "list_devices"]
-__version__ = "1"
+
+try:
+    __version__ = _package_version("yolocpp")
+except PackageNotFoundError:
+    __version__ = "0+unknown"
 
 _DLL_ENV = "YOLO_CPP_DLL"
 _DLL_DIRS_ENV = "YOLO_CPP_DLL_DIRS"
@@ -46,6 +52,9 @@ def _register_runtime_dirs() -> list:
     if os.name != "nt" or not hasattr(os, "add_dll_directory"):
         return []
     dirs: list[str] = []
+    here = Path(__file__).resolve().parent
+    if here.is_dir():
+        dirs.append(str(here))
     for extra in os.environ.get(_DLL_DIRS_ENV, "").split(os.pathsep):
         if extra and os.path.isdir(extra):
             dirs.append(extra)
@@ -74,15 +83,21 @@ def _find_dll() -> str:
             raise FileNotFoundError(f"{_DLL_ENV}={env} does not exist")
         return env
     here = Path(__file__).resolve().parent
+    repo_root = here.parent.parent
     names = ["yolocpp.dll", "libyolocpp.so", "libyolocpp.dylib"]
     roots = [
         here,
-        here.parent / "build" / "Release",
-        here.parent / "build",
-        here.parent / "build-hip" / "Release",
-        here.parent / "build-hip",
-        here.parent / "build-hip-104" / "Release",
+        repo_root / "build" / "Release",
+        repo_root / "build",
+        repo_root / "build-ci" / "Release",
+        repo_root / "build-ci",
+        repo_root / "build-vk" / "Release",
+        repo_root / "build-vk",
+        repo_root / "build-hip" / "Release",
+        repo_root / "build-hip",
+        repo_root / "build-hip-104" / "Release",
         Path.cwd() / "build" / "Release",
+        Path.cwd() / "build-vk" / "Release",
     ]
     for root in roots:
         for n in names:
@@ -399,6 +414,7 @@ class YOLO:
         self.cpu_mask = cpu_mask
         self.threads = int(threads)
         self.fp16 = bool(fp16)
+        self._lock = threading.Lock()  # one native handle cannot be entered by two threads
 
         backend_name = str(backend if backend is not None else "cpu").strip().lower()
         backend_name = {"vk": "vulkan", "dnnl": "onednn", "rknn": "rknpu"}.get(backend_name, backend_name)
@@ -578,16 +594,17 @@ class YOLO:
     def raw_outputs(self) -> list[np.ndarray]:
         """Raw graph outputs after the most recent predict()/call()."""
         api = _lib()
-        out = []
-        for shape in self.output_shapes():
-            n = int(np.prod(shape, dtype=np.int64))
-            buf = np.empty(n, dtype=np.float32)
-            ptr = buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-            got = api.lib.yolo_output_data(self._h, len(out), ptr, int(n))
-            if got < 0:
-                raise RuntimeError(f"yolo.cpp: {api.error()}")
-            out.append(buf.reshape(shape).copy())
-        return out
+        with self._lock:
+            out = []
+            for shape in self.output_shapes():
+                n = int(np.prod(shape, dtype=np.int64))
+                buf = np.empty(n, dtype=np.float32)
+                ptr = buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                got = api.lib.yolo_output_data(self._h, len(out), ptr, int(n))
+                if got < 0:
+                    raise RuntimeError(f"yolo.cpp: {api.error()}")
+                out.append(buf.reshape(shape).copy())
+            return out
 
     def bench(self, source: Any, reps: int = 20, warmup: int = 2) -> float:
         """Return backend run() milliseconds per call, excluding pre/post processing."""
@@ -596,7 +613,8 @@ class YOLO:
         arr = np.ascontiguousarray(arr, dtype=np.uint8)
         h, w = arr.shape[:2]
         ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte))
-        ms = api.lib.yolo_bench(self._h, ptr, int(w), int(h), int(is_bgr), int(reps), int(warmup))
+        with self._lock:
+            ms = api.lib.yolo_bench(self._h, ptr, int(w), int(h), int(is_bgr), int(reps), int(warmup))
         if ms < 0:
             raise RuntimeError(f"yolo.cpp: {api.error()}")
         return float(ms)
@@ -612,10 +630,11 @@ class YOLO:
             raise ValueError(f"expected HWC 3-channel image, got {img.shape}")
         h, w = img.shape[:2]
         out = np.zeros((int(max_det), 6), dtype=np.float32)
-        n = _check_ret(api.lib.yolo_detect(
-            self._h, img.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte)), w, h, int(bool(bgr)),
-            float(conf), float(iou), int(max_det),
-            out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), int(out.shape[0])))
+        with self._lock:
+            n = _check_ret(api.lib.yolo_detect(
+                self._h, img.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte)), w, h, int(bool(bgr)),
+                float(conf), float(iou), int(max_det),
+                out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), int(out.shape[0])))
         boxes = Boxes(out[:n].copy(), self.names)
         r = Results(boxes, (h, w), self.names, orig_img=img if keep_img else None)
         if verbose:
