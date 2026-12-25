@@ -115,6 +115,8 @@ class _Api:
         lib.yolo_open_ex2.restype = p
         lib.yolo_list_devices.argtypes = [cp, ctypes.c_int]
         lib.yolo_list_devices.restype = ctypes.c_int
+        lib.yolo_cpu_targets.argtypes = [cp, ctypes.c_int]
+        lib.yolo_cpu_targets.restype = ctypes.c_int
         lib.yolo_close.argtypes = [p]
         lib.yolo_close.restype = None
         lib.yolo_names.argtypes = [p]
@@ -193,12 +195,31 @@ class DeviceInfo:
                 f"subgroup={self.subgroup}, coopmat={self.cooperative_matrix}, vram={self.vram_gb:.1f}GiB)")
 
 
+def _cpu_targets() -> list[DeviceInfo]:
+    """Enumerate the explicit CPU targets compiled into the loaded library."""
+    api = _lib()
+    buf = ctypes.create_string_buffer(4096)
+    n = api.lib.yolo_cpu_targets(buf, len(buf))
+    if n < 0:
+        raise RuntimeError(f"yolo.cpp: {api.error()}")
+    text = buf.value.decode("utf-8", "replace")
+    targets: list[DeviceInfo] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        fields = line.split("\t")
+        if len(fields) < 3:
+            continue
+        targets.append(DeviceInfo.cpu(int(fields[0]), fields[1], fields[2]))
+    return targets
+
+
 def list_devices(include_cpu: bool = False) -> list[DeviceInfo]:
     """Return Vulkan devices visible to the loader.
 
-    The C ABI enumerates Vulkan devices.  When ``include_cpu`` is true, three explicit CPU targets
-    are appended: AVX-512 (device index 0), AVX2 (index 1), and SSE4.2 (index 2).  CPU ``device=-1``
-    remains auto selection.
+    The C ABI enumerates Vulkan devices.  When ``include_cpu`` is true, the explicit CPU targets
+    compiled into the library are appended: x86 builds expose AVX-512/AVX2/SSE4.2 and AArch64
+    builds expose NEON.  CPU ``device=-1`` remains auto selection.
     """
     devices: list[DeviceInfo] = []
     api = _lib()
@@ -208,11 +229,7 @@ def list_devices(include_cpu: bool = False) -> list[DeviceInfo]:
         text = buf.value.decode("utf-8", "replace")
         devices.extend(DeviceInfo(line.split("\t"), backend="vulkan") for line in text.splitlines() if line.strip())
     if include_cpu:
-        devices.extend((
-            DeviceInfo.cpu(0, "CPU (AVX-512)", "avx512"),
-            DeviceInfo.cpu(1, "CPU (AVX2)", "avx2"),
-            DeviceInfo.cpu(2, "CPU (SSE4.2)", "sse4.2"),
-        ))
+        devices.extend(_cpu_targets())
     return devices
 
 
@@ -384,14 +401,17 @@ class YOLO:
         self.fp16 = bool(fp16)
 
         backend_name = str(backend if backend is not None else "cpu").strip().lower()
-        backend_name = {"vk": "vulkan", "dnnl": "onednn"}.get(backend_name, backend_name)
+        backend_name = {"vk": "vulkan", "dnnl": "onednn", "rknn": "rknpu"}.get(backend_name, backend_name)
         if backend_name in ("cuda", "ncnn"):
             raise ValueError(
                 f"backend {backend!r} is not supported by yolocpp; use backend='vulkan' or 'hip' "
                 "and select a target with yolocpp.list_devices()"
             )
-        if backend_name not in ("cpu", "vulkan", "hip", "onednn"):
+        if backend_name not in ("cpu", "vulkan", "hip", "onednn", "rknpu"):
             raise ValueError(f"unsupported backend: {backend!r}")
+        if backend_name == "rknpu":
+            # The RK356x NPU has no FP32 compute path: the backend always runs FP16.
+            self.fp16 = True
         if isinstance(device, DeviceInfo):
             if device.backend != backend_name:
                 raise ValueError(
@@ -402,10 +422,14 @@ class YOLO:
             device_index = -1
         else:
             device_index = int(device)
-        if backend_name == "cpu" and device_index not in (-1, 0, 1, 2):
-            raise ValueError(
-                f"invalid CPU device index {device_index}; use -1=auto, 0=AVX-512, 1=AVX2, 2=SSE4.2"
-            )
+        if backend_name == "cpu":
+            targets = _cpu_targets()
+            valid = {-1} | {d.index for d in targets}
+            if device_index not in valid:
+                raise ValueError(
+                    f"invalid CPU device index {device_index}; use -1 (auto) or one of "
+                    f"{[d.index for d in targets]} from list_devices(include_cpu=True)"
+                )
         self.backend = backend_name
         self.device = device_index
 

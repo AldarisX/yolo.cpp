@@ -1,11 +1,11 @@
 # yolo.cpp
 
-多后端 YOLO 检测推理器：直接读取 Ultralytics `.pt`，在 CPU（内置 SIMD / oneDNN）、HIP（ROCm）和 Vulkan 后端之间切换。不依赖 Python、ONNX、OpenCV 或第三方推理框架。
+多后端 YOLO 检测推理器：直接读取 Ultralytics `.pt`，在 CPU（内置 SIMD / oneDNN）、RKNPU（AXRKNPU）、HIP（ROCm）和 Vulkan 后端之间切换。不依赖 Python、ONNX、OpenCV 或第三方推理框架。
 
 > 当前主要完善 **Vulkan** 后端，重点是跨厂商调度、算子融合、性能与数值验证；CPU、oneDNN 和 HIP 保持可用。
 
 - 模型：YOLOv8 / YOLO11 / YOLO26，`detect` 头
-- 精度：内置 CPU fp32；oneDNN fp16 Conv；HIP/Vulkan fp32、fp16
+- 精度：内置 CPU fp32，AArch64 还可选 fp16；oneDNN fp16 Conv；RKNPU 固定 fp16；HIP/Vulkan fp32、fp16
 - 后处理：letterbox(114)、DFL / 直回归 / end2end、NMS
 - Python：`ctypes` 绑定，无 pybind11
 
@@ -29,8 +29,11 @@
 .\tools\build.ps1 -Backends onednn
 .\tools\build.ps1 -Backends vulkan
 .\tools\build.ps1 -Backends hip
-.\tools\build.ps1 -Backends onednn,vulkan,hip
+.\tools\build.ps1 -Backends rknpu
+.\tools\build.ps1 -Backends onednn,vulkan,hip,rknpu
 ```
+
+RKNPU 后端从独立的 AXRKNPU 算子库构建（默认取源码树旁的 `../AXRKNPU`，也可用 `-DYOLO_RKNPU_DIR=<AXRKNPU 源码树>` 指定），仅支持 Linux AArch64。始终使用 FP16 计算，`--fp16` 对它是无操作；`--backend rknpu`（别名 `rknn`）即可运行，`YOLO_RKNPU_NODE=/dev/dri/card1` 可显式指定 DRM 节点。
 
 依赖与 SDK 位置：
 
@@ -45,6 +48,16 @@ cmake -S . -B build -DYOLO_BACKENDS=vulkan
 cmake --build build --config Release
 ```
 
+AArch64（Linux 等）直接用 CMake。最低目标为 Cortex-A55（Armv8.2-A + FEAT_FP16），构建会给 AArch64 源码加 `-march=armv8.2-a+fp16 -mtune=cortex-a55`，目标文件允许包含 FP16 算术指令；不使用 `-march=native`：
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+AArch64 以 Armv8.2-A + FEAT_FP16 为最低目标；`--fp16` 默认使用原生 fp16 FMA 累加内核（`neon+fp16acc`），`YOLO_CPU_F16_ACC=0` 可回退到 fp16 存储 + fp32 累加。
+
 ## CLI
 
 ```powershell
@@ -56,18 +69,19 @@ cmake --build build --config Release
 | 参数 | 说明 |
 |---|---|
 | `--image <file.ppm>` | P6 PPM 输入；jpg/png 需先转换 |
-| `--backend <name>` | `cpu`、`onednn`、`hip`、`vulkan`；别名 `dnnl`、`vk` |
-| `--fp16` | oneDNN/HIP/Vulkan 的 fp16 路径；内置 CPU 会回退 fp32 |
+| `--backend <name>` | `cpu`、`onednn`、`hip`、`vulkan`、`rknpu`；别名 `dnnl`、`vk`、`rknn` |
+| `--fp16` | fp16 存储：AArch64 内置 CPU、oneDNN、HIP、Vulkan；x86 内置 CPU 会回退 fp32；RKNPU 始终 fp16，忽略该开关 |
 | `--bench <n>` / `--compare` | 计时 / 与 CPU 比较输出 |
 | `--dump-graph` / `--quiet` | 打印层摘要 / 只输出检测结果 |
 
-其他常用项包括 `--threads`、`--conf`、`--iou`、`--max`、`--avx512`、`--vk-device`、`--dump-input`、`--dump-layers`、`--json`。完整列表见 `yolo --help`；`yolo --backends` 查看已编入的后端，`yolo --list-devices` 列出 Vulkan 设备。
+其他常用项包括 `--threads`、`--conf`、`--iou`、`--max`、`--cpu`、`--avx512`、`--vk-device`、`--dump-input`、`--dump-layers`、`--json`。完整列表见 `yolo --help`；`yolo --backends` 查看已编入的后端，`yolo --list-devices` 列出 Vulkan 设备。
 
 ## 后端
 
-- **内置 CPU**：AVX-512 / AVX2 / SSE4.2 运行时派发，fp32；需要 x86 SSE4.2 或更高 ISA，无 scalar fallback。`--avx512 0` 选择 AVX2 目标，`--no-avx512` 等价。
+- **内置 CPU**：x86 用 AVX-512 / AVX2 / SSE4.2 运行时派发（需要 SSE4.2 或更高 ISA，无 scalar fallback）；AArch64 最低目标 Cortex-A55（Armv8.2-A + FEAT_FP16），NEON/FP16 算术在编译期启用（目标文件可含 FP16 算术指令），不再在运行时探测 FP16。`--cpu <auto|isa>` 显式选择目标（x86 的 `--avx512 0` 仍等于选择 AVX2）；`--fp16` 在 AArch64 上使用 fp16 存储，默认用 fp16 FMA 累加（`YOLO_CPU_F16_ACC=0` 改用 fp32 累加）；`--compare --fp16` 仍以 CPU fp32 为参考。
 - **oneDNN**：Conv、MatMul、Softmax 使用 oneDNN；`--fp16` 使用 fp16 Conv 路径；`--cpu-mask` / `YOLO_CPU_MASK` 仅影响该后端。
 - **HIP**：默认 MIOpen 卷积（可回退 im2col），`YOLO_HIP_CONV=hipdnn` 启用 hipDNN；支持 fp32/fp16。
+- **RKNPU**：基于 AXRKNPU 的纯 FP16 后端（RK3566/RK3568，Linux AArch64）。算子：Conv（dense/depthwise，含首层 compact C=3、低通道 C=8/N=4、fp32 bias、融合 SiLU）、Add/Concat/Split、MaxPool、Upsample、Sigmoid/SiLU、attention（per-head QK→scale→Softmax→PV）、MatMul/Transpose；权重在 `prepare()` 一次性打包，整图低层任务按节点分块提交，attention 按 head 拆分提交以避免超过 RKNPU 驱动 6 秒单 job 超时。RK3566 CNA 的稠密卷积要求 `W*(C/16-1) <= 2047`，超过时（YOLO11s/YOLO26s 的 `16.C3k2.cv1`：C=512,W=80）后端会自动把输入通道切分、分段卷积后做部分和 Add（并保留融合 SiLU/bias 语义），避免 CNA 内部计数溢出产生静默错误。attention 的 score scale 直接折叠进 `Program::softmax` 的 Exp 预缩放（不再发全张量 scale）；P/V 转置使用 `feature_to_normal` + identity MatMul 快速路径，400×400 转置从约 42 ms 降到约 8 ms，每个 attention head 的 NPU 计算从约 82 ms 降到约 30 ms。Detect 头中 `4+80` 通道的 Concat 没有设备消费者，在 `get()` 回读时按通道拼接。它不需要 `librknnrt.so`/RKNN-Toolkit2，也不会回退 CPU；不支持的 SoC（如当前尚未实现编码器的 RK3588）会在 `prepare()` 报错。`--fp16`/`Meta::fp16` 对输入、权重和激活一律强制 FP16。
 - **Vulkan**：内置 SPIR-V shader；支持 fp32/fp16；NVIDIA 默认 32-lane subgroup，AMD/Intel 保留原生宽度；默认 64x64 SIMT Conv schedule（保留少量设备/形状例外）。详细调优见 [docs/vulkan_cross_vendor.md](docs/vulkan_cross_vendor.md)。
 
 ## Python
@@ -103,11 +117,12 @@ python -m unittest tests.test_yolocpp -v
 
 ## 调试
 
-常用设置：`YOLO_INFO=1`、`YOLO_TRACE=1`、`YOLO_VK_DEVICE=<n|name>`、`YOLO_VK_F16_ACC=0`、`YOLO_HIP_CONV=im2col|hipdnn`。其他实验/诊断开关以源码中的 `getenv("YOLO_...")` 为准；其中部分会故意改变输出，仅用于计时或归因。
+常用设置：`YOLO_INFO=1`、`YOLO_TRACE=1`、`YOLO_CPU=neon`（x86 为 `avx512|avx2|sse4.2`）、`YOLO_CPU_F16_ACC=0`、`YOLO_VK_DEVICE=<n|name>`、`YOLO_VK_F16_ACC=0`、`YOLO_HIP_CONV=im2col|hipdnn`、`YOLO_RKNPU_NODE=/dev/dri/card1`、`YOLO_RKNPU_CHUNK=<每 job 节点数>`、`YOLO_RKNPU_TRACE=1`。其他实验/诊断开关以源码中的 `getenv("YOLO_...")` 为准；其中部分会故意改变输出，仅用于计时或归因。
 
 ## 已知限制
 
 - 只支持 detect 头，输入尺寸固定为 640x640；`.pt` 的 ZIP 条目仅支持 `STORED`。
-- 内置 CPU 只有 fp32，且需要 x86 SSE4.2+；oneDNN/HIP/Vulkan 提供 fp16 路径。
+- x86 内置 CPU 只有 fp32（需要 SSE4.2+）；AArch64 最低要求 Cortex-A55（Armv8.2-A + FEAT_FP16），提供 fp32 与 fp16（默认 fp16 FMA 累加，可用 `YOLO_CPU_F16_ACC=0` 改用 fp32 累加，精度低于 fp32）；oneDNN/HIP/Vulkan 提供 fp16 路径。
 - Vulkan 需要 Vulkan 1.3 驱动；HIP 可用性取决于 ROCm、驱动和具体 gfx 架构。
+- RKNPU 后端仅支持 RK3566/RK3568（AXRKNPU 的 RK3588 编码器仍是占位），且始终 FP16：与 fp32 参考的最大输出差会高于 CPU fp16，检测阈值/精度按 FP16 预期；`--compare` 的 `1e-2` 严格阈值可能返回 2（输出仍会打印，不代表推理失败）。RKNPU 驱动在一次 job 超时后可能处于挂起状态，需要重启板子恢复。
 - Python 的 `classes` 过滤、`agnostic_nms=True` 和自定义 `predictor` 尚未实现。

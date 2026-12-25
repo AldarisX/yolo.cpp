@@ -1,4 +1,6 @@
-// cpu_dispatch.cpp - CPUID based ISA detection and kernel selection
+// cpu_dispatch.cpp - runtime CPU feature detection and kernel selection
+//   x86: CPUID + XCR0
+//   AArch64: build target is Armv8.2-A + FEAT_FP16 (minimum Cortex-A55), so NEON/FP16 are fixed
 #include "cpu_kernels.h"
 
 #include <cstdio>
@@ -9,14 +11,24 @@
 
 #if defined(_MSC_VER)
 #include <intrin.h>
-#elif defined(__GNUC__) || defined(__clang__)
-#include <cpuid.h>
 #endif
 
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
 #define YOLO_X86_CPU 1
 #else
 #define YOLO_X86_CPU 0
+#endif
+
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64__)
+#define YOLO_ARM64_CPU 1
+#else
+#define YOLO_ARM64_CPU 0
+#endif
+
+#if YOLO_X86_CPU
+#if !defined(_MSC_VER)
+#include <cpuid.h>
+#endif
 #endif
 
 namespace yolo {
@@ -39,18 +51,51 @@ unsigned long long read_xcr0() {
 #endif
 #endif
 
+struct TargetEntry {
+    const char* name;
+    const char* isa;
+};
+
+#if YOLO_X86_CPU
+const TargetEntry kTargets[] = {
+    {"AVX-512", "avx512"},
+    {"AVX2", "avx2"},
+    {"SSE4.2", "sse4.2"},
+};
+#elif YOLO_ARM64_CPU
+const TargetEntry kTargets[] = {
+    {"NEON", "neon"},
+};
+#else
+const TargetEntry kTargets[] = {
+    {"scalar", "scalar"},
+};
+#endif
+constexpr int kTargetCount = (int)(sizeof(kTargets) / sizeof(kTargets[0]));
+
 CpuFeatures normalize_features(CpuFeatures f) {
+#if YOLO_X86_CPU
     if (f.avx512) f.avx2 = true;
     if (f.avx2) f.sse42 = true;
+#endif
+#if YOLO_ARM64_CPU
+    // AArch64 builds target Armv8.2-A + FEAT_FP16 (minimum Cortex-A55).
+    if (f.neon) f.fp16 = true;
+    if (f.fp16) f.neon = true;
+#endif
     return f;
 }
 
 const char* target_name(int cpu_target) {
     switch (cpu_target) {
         case kCpuTargetAuto: return "auto";
+#if YOLO_X86_CPU
         case kCpuTargetAvx512: return "AVX-512";
         case kCpuTargetAvx2: return "AVX2";
         case kCpuTargetSse42: return "SSE4.2";
+#elif YOLO_ARM64_CPU
+        case kCpuTargetNeon: return "NEON";
+#endif
         default: return "invalid CPU target";
     }
 }
@@ -61,7 +106,47 @@ const char* target_name(int cpu_target) {
                              available + ")");
 }
 
+std::string target_list() {
+    std::string s;
+    for (int i = 0; i < kTargetCount; i++) {
+        if (!s.empty()) s += ", ";
+        s += std::to_string(i);
+        s += "=";
+        s += kTargets[i].name;
+    }
+    return s;
+}
+
+bool ieq(const char* a, const char* b) {
+    while (*a && *b) {
+        const char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a - 'A' + 'a') : *a;
+        const char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b - 'A' + 'a') : *b;
+        if (ca != cb) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
 }  // namespace
+
+int cpu_target_count() { return kTargetCount; }
+
+const char* cpu_target_name(int index) {
+    return (index >= 0 && index < kTargetCount) ? kTargets[index].name : nullptr;
+}
+
+const char* cpu_target_isa(int index) {
+    return (index >= 0 && index < kTargetCount) ? kTargets[index].isa : nullptr;
+}
+
+int cpu_target_from_name(const char* name) {
+    if (!name) return -1;
+    for (int i = 0; i < kTargetCount; i++) {
+        if (ieq(name, kTargets[i].isa) || ieq(name, kTargets[i].name)) return i;
+    }
+    return -1;
+}
 
 CpuFeatures cpu_detect_features() {
     CpuFeatures info;
@@ -94,6 +179,11 @@ CpuFeatures cpu_detect_features() {
     }
     info.avx2 = info.sse42 && avx && fma && ymm_ok && avx2;
     info.avx512 = info.avx2 && avx512f && avx512bw;
+#elif YOLO_ARM64_CPU
+    // The AArch64 build targets Armv8.2-A + FEAT_FP16 (minimum Cortex-A55), so NEON/ASIMD and
+    // FP16 vector arithmetic are guaranteed by the build target rather than detected at runtime.
+    info.neon = true;
+    info.fp16 = true;
 #endif
     return info;
 }
@@ -101,9 +191,14 @@ CpuFeatures cpu_detect_features() {
 std::string cpu_isa_report(const CpuFeatures& raw) {
     const CpuFeatures i = normalize_features(raw);
     std::string s;
+#if YOLO_X86_CPU
     if (i.avx512) s += "avx512 ";
     if (i.avx2) s += "avx2 ";
     if (i.sse42) s += "sse4.2 ";
+#elif YOLO_ARM64_CPU
+    if (i.neon) s += "neon ";
+    if (i.fp16) s += "fp16 ";
+#endif
     if (!s.empty() && s.back() == ' ') s.pop_back();
     return s.empty() ? "none" : s;
 }
@@ -112,6 +207,7 @@ std::string cpu_isa_report() { return cpu_isa_report(cpu_detect_features()); }
 
 const CpuKernels& cpu_select_kernels(int cpu_target, const CpuFeatures& raw) {
     const CpuFeatures info = normalize_features(raw);
+#if YOLO_X86_CPU
     switch (cpu_target) {
         case kCpuTargetSse42:
             if (info.sse42) return kernels_sse42();
@@ -132,8 +228,19 @@ const CpuKernels& cpu_select_kernels(int cpu_target, const CpuFeatures& raw) {
             unsupported_target(cpu_target, info);
         default:
             throw std::invalid_argument(std::string("invalid CPU device index ") + std::to_string(cpu_target) +
-                                        "; use -1=auto, 0=AVX-512, 1=AVX2, 2=SSE4.2");
+                                        "; use -1=auto, " + target_list());
     }
+#elif YOLO_ARM64_CPU
+    if (cpu_target != kCpuTargetAuto && cpu_target != kCpuTargetNeon) {
+        throw std::invalid_argument(std::string("invalid CPU device index ") + std::to_string(cpu_target) +
+                                    "; use -1=auto, " + target_list());
+    }
+    if (info.neon) return kernels_neon();
+    unsupported_target(cpu_target, info);
+#else
+    (void)cpu_target;
+    unsupported_target(kCpuTargetAuto, info);
+#endif
 }
 
 const CpuKernels& cpu_select_kernels(int cpu_target) {
@@ -143,10 +250,14 @@ const CpuKernels& cpu_select_kernels(int cpu_target) {
     const char* forced = getenv("YOLO_CPU");
     if (forced && *forced) {
         int forced_target = -99;
+#if YOLO_X86_CPU
         if (std::strcmp(forced, "avx512") == 0) forced_target = kCpuTargetAvx512;
         else if (std::strcmp(forced, "avx2") == 0) forced_target = kCpuTargetAvx2;
         else if (std::strcmp(forced, "sse4.2") == 0 || std::strcmp(forced, "sse42") == 0)
             forced_target = kCpuTargetSse42;
+#elif YOLO_ARM64_CPU
+        if (std::strcmp(forced, "neon") == 0) forced_target = kCpuTargetNeon;
+#endif
         try {
             if (forced_target != -99) return cpu_select_kernels(forced_target, detected);
         } catch (const std::exception&) {
@@ -156,6 +267,38 @@ const CpuKernels& cpu_select_kernels(int cpu_target) {
                 cpu_isa_report(detected).c_str());
     }
     return cpu_select_kernels(kCpuTargetAuto, detected);
+}
+
+const CpuKernels16& cpu_select_kernels16(int cpu_target, const CpuFeatures& raw, bool want_f16acc) {
+    const CpuFeatures info = normalize_features(raw);
+#if YOLO_ARM64_CPU
+    if (cpu_target != kCpuTargetAuto && cpu_target != kCpuTargetNeon) {
+        throw std::invalid_argument(std::string("invalid CPU device index ") + std::to_string(cpu_target) +
+                                    "; use -1=auto, " + target_list());
+    }
+    if (!info.neon) unsupported_target(cpu_target, info);
+    if (want_f16acc) return kernels_neon_f16acc();
+    return kernels_neon_f16();
+#else
+    (void)cpu_target;
+    (void)info;
+    (void)want_f16acc;
+    throw std::runtime_error("CPU fp16 kernels are only available on AArch64");
+#endif
+}
+
+const CpuKernels16& cpu_select_kernels16(int cpu_target) {
+#if YOLO_ARM64_CPU
+    static const CpuFeatures detected = cpu_detect_features();
+    // Native fp16 FMA is the default (mirroring YOLO_VK_F16_ACC on Vulkan): only an explicit
+    // "0" selects the fp16-storage / fp32-accumulate kernels for accuracy comparisons.
+    static const char* acc_env = getenv("YOLO_CPU_F16_ACC");
+    static const bool want_acc = !(acc_env && std::strcmp(acc_env, "0") == 0);
+    return cpu_select_kernels16(cpu_target, detected, want_acc);
+#else
+    (void)cpu_target;
+    throw std::runtime_error("CPU fp16 kernels are only available on AArch64");
+#endif
 }
 
 }  // namespace yolo

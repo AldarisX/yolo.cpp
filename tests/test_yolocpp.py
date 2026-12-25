@@ -41,6 +41,13 @@ class FakeLib:
         ctypes.memmove(ctypes.addressof(buf) + n, b"\0", 1)
         return n
 
+    def yolo_cpu_targets(self, buf, buflen):
+        text = b"0\tCPU (AVX-512)\tavx512\n1\tCPU (AVX2)\tavx2\n2\tCPU (SSE4.2)\tsse4.2\n"
+        n = min(len(text), buflen - 1)
+        ctypes.memmove(buf, text, n)
+        ctypes.memmove(ctypes.addressof(buf) + n, b"\0", 1)
+        return n
+
     def yolo_detect(self, handle, data, w, h, bgr, conf, iou, max_det, out, cap):
         self.last_detect = {
             "w": w, "h": h, "bgr": bgr, "conf": conf, "iou": iou,
@@ -119,6 +126,27 @@ class BindingTests(unittest.TestCase):
             if old is not None:
                 os.environ["YOLO_CPU"] = old
 
+    def test_cpu_targets_follow_c_library(self):
+        def arm_targets(buf, buflen):
+            text = b"0\tCPU (NEON)\tneon\n"
+            n = min(len(text), buflen - 1)
+            ctypes.memmove(buf, text, n)
+            ctypes.memmove(ctypes.addressof(buf) + n, b"\0", 1)
+            return n
+
+        self.api.lib.yolo_cpu_targets = arm_targets
+        targets = yolocpp.list_devices(include_cpu=True)
+        cpu = [d for d in targets if d.backend == "cpu"]
+        self.assertEqual([(d.index, d.name, d.isa) for d in cpu], [(0, "CPU (NEON)", "neon")])
+        model = yolocpp.YOLO("fake.pt", backend="cpu", device=cpu[0])
+        try:
+            self.assertEqual(model.device, 0)
+            self.assertEqual(self.api.lib.open_args[4], 0)
+        finally:
+            model.__del__()
+        with self.assertRaises(ValueError):
+            yolocpp.YOLO("fake.pt", backend="cpu", device=1)
+
     def test_predict_defaults_match_ultralytics(self):
         results = self.model.predict(self.img)
         self.assertEqual(len(results), 1)
@@ -175,6 +203,16 @@ class BindingTests(unittest.TestCase):
             self.model.predict(self.img, predictor=object())
         with self.assertRaises(TypeError):
             self.model.predict(self.img, save=True)
+
+    def test_rknpu_backend_alias_forces_fp16(self):
+        model = yolocpp.YOLO("fake.pt", backend="rknn", fp16=False)
+        try:
+            self.assertEqual(model.backend, "rknpu")
+            self.assertTrue(model.fp16)
+            self.assertEqual(self.api.lib.open_args[1], b"rknpu")
+            self.assertEqual(self.api.lib.open_args[3], 1)
+        finally:
+            model.__del__()
 
     def test_keep_img_false(self):
         result = self.model(self.img, keep_img=False)[0]

@@ -22,7 +22,7 @@ static void usage() {
         "usage: yolo --model <model.pt> [options]\n"
         "\n"
         "  --image <file.ppm>      input image (P6 PPM; convert with ffmpeg)\n"
-        "  --backend <name>        compute backend: cpu | onednn | hip | vulkan (default cpu)\n"
+        "  --backend <name>        compute backend: cpu | onednn | hip | vulkan | rknpu (default cpu)\n"
         "  --backends              list the backends this binary was built with, then exit\n"
         "  --vk-device <n|name>    pick the Vulkan device by index or name substring\n"
         "  --list-devices          list the Vulkan devices and exit\n"
@@ -36,9 +36,12 @@ static void usage() {
         "  --top <k>               print k slowest nodes and per-op totals (default 0)\n"
         "  --dump-graph            print the layer summary while building\n"
         "  --compare               run cpu and the selected backend, diff graph outputs\n"
-        "  --fp16                  fp16 storage for oneDNN/HIP/Vulkan; CPU falls back to fp32\n"
-        "  --avx512 <0|1>          CPU target: 1=AVX-512 (default), 0=AVX2; falls back to lower SIMD\n"
-        "  --no-avx512             alias for --avx512 0\n"
+        "  --fp16                  fp16 storage for AArch64 CPU (native fp16 FMA, minimum Cortex-A55), oneDNN, HIP,\n"
+        "                          Vulkan; x86 CPU falls back to fp32; rknpu always computes in fp16\n"
+        "  --cpu <auto|isa>        CPU target: auto (default) or an ISA of this build\n"
+        "                          (x86: avx512, avx2, sse4.2; AArch64: neon); explicit x86 tiers fall back\n"
+        "  --avx512 <0|1>          x86 alias: 1=AVX-512 (default), 0=AVX2; falls back to lower SIMD\n"
+        "  --no-avx512             alias for --avx512 0 (x86 only)\n"
         "  --dump-input <file>     dump the letterboxed NCHW fp32 input\n"
         "  --dump-node <name>      dump a named graph node (requires --dump-node-out)\n"
         "  --dump-node-out <file>  output path for --dump-node\n"
@@ -50,10 +53,11 @@ static void usage() {
 
 static int run(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    std::string model_path, image_path, out_path, backend_name = "cpu", dump_input, dump_node, dump_node_path, dump_layers, json_path, vk_device, cpu_mask;
+    std::string model_path, image_path, out_path, backend_name = "cpu", dump_input, dump_node, dump_node_path,
+        dump_layers, json_path, vk_device, cpu_mask, cpu_name = "auto";
     int threads = 0, bench = 0, topk = 0, maxdet = 20;
     float conf = 0.25f, iou = 0.45f;
-    bool dump_graph = false, quiet = false, compare = false, fp16 = false, avx512 = true,
+    bool dump_graph = false, quiet = false, compare = false, fp16 = false, avx512 = true, avx512_explicit = false,
          list_devices = false, list_backends = false;
 
     for (int i = 1; i < argc; i++) {
@@ -77,8 +81,14 @@ static int run(int argc, char** argv) {
         else if (a == "--quiet") quiet = true;
         else if (a == "--compare") compare = true;
         else if (a == "--fp16") fp16 = true;
-        else if (a == "--avx512") avx512 = next("--avx512") != "0";
-        else if (a == "--no-avx512") avx512 = false;
+        else if (a == "--cpu") cpu_name = next("--cpu");
+        else if (a == "--avx512") {
+            avx512 = next("--avx512") != "0";
+            avx512_explicit = true;
+        } else if (a == "--no-avx512") {
+            avx512 = false;
+            avx512_explicit = true;
+        }
         else if (a == "--dump-input") dump_input = next("--dump-input");
         else if (a == "--dump-node") dump_node = next("--dump-node");
         else if (a == "--dump-node-out") dump_node_path = next("--dump-node-out");
@@ -101,6 +111,9 @@ static int run(int argc, char** argv) {
 #endif
 #ifdef YOLO_VULKAN
         printf(" vulkan");
+#endif
+#ifdef YOLO_RKNPU
+        printf(" rknpu");
 #endif
         printf("\n");
         return 0;
@@ -141,8 +154,26 @@ static int run(int argc, char** argv) {
         setenv("YOLO_CPU_MASK", cpu_mask.c_str(), 1);
 #endif
     }
-    // CLI --avx512 maps to an explicit CPU device target passed to each backend instance.
-    const int cpu_target = avx512 ? kCpuTargetAvx512 : kCpuTargetAvx2;
+    // --cpu names an ISA of this build; --avx512 stays an x86 compatibility alias.
+    int cpu_target = kCpuTargetAuto;
+    if (cpu_name != "auto") {
+        cpu_target = cpu_target_from_name(cpu_name.c_str());
+        if (cpu_target < 0) {
+            std::string known;
+            for (int i = 0; i < cpu_target_count(); i++) {
+                if (!known.empty()) known += ", ";
+                known += cpu_target_isa(i);
+            }
+            fail("unknown CPU target '" + cpu_name + "' (available: auto, " + known + ")");
+        }
+    } else if (avx512_explicit) {
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64__)
+        (void)avx512;
+        fail("--avx512 / --no-avx512 are x86-only; use --cpu neon on AArch64");
+#else
+        cpu_target = avx512 ? kCpuTargetAvx512 : kCpuTargetAvx2;
+#endif
+    }
 
     try {
         const auto t_load0 = std::chrono::high_resolution_clock::now();
@@ -164,7 +195,7 @@ static int run(int argc, char** argv) {
                    std::chrono::duration<double, std::milli>(t_load1 - t_load0).count());
 
         std::unique_ptr<Backend> be;
-        if (backend_name == "cpu") be = make_cpu_backend(threads, cpu_target);
+        if (backend_name == "cpu") be = make_cpu_backend(threads, cpu_target, fp16);
 #ifdef YOLO_ONEDNN
         else if (backend_name == "onednn" || backend_name == "dnnl") be = make_onednn_backend(threads);
 #endif
@@ -191,6 +222,9 @@ static int run(int argc, char** argv) {
             be = make_vulkan_backend(dev);
         }
 #endif
+#ifdef YOLO_RKNPU
+        else if (backend_name == "rknpu" || backend_name == "rknn") be = make_rknpu_backend();
+#endif
         else fail("unsupported backend: " + backend_name +
                   " (available: cpu"
 #ifdef YOLO_ONEDNN
@@ -201,6 +235,9 @@ static int run(int argc, char** argv) {
 #endif
 #ifdef YOLO_VULKAN
                   ", vulkan"
+#endif
+#ifdef YOLO_RKNPU
+                  ", rknpu"
 #endif
                   ")");
         be->request_timings(topk > 0);
@@ -222,7 +259,9 @@ static int run(int argc, char** argv) {
         }
 
         if (compare) {
-            auto be_cpu = make_cpu_backend(threads, cpu_target);
+            // The reference stays fp32 even with --fp16 so the diff measures the selected
+            // backend's fp16 path against the fp32 graph output.
+            auto be_cpu = make_cpu_backend(threads, cpu_target, false);
             be_cpu->prepare(m);
             be_cpu->set_input(m.input_tid, input.data());
             be_cpu->run();

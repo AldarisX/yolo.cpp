@@ -92,7 +92,7 @@ struct Meta {
     std::vector<int> strides;
     std::vector<std::string> names;
     int max_det = 300;
-    bool fp16 = false;      // half tensor storage/operator I/O; accumulation remains fp32 by default
+    bool fp16 = false;      // half tensor storage/operator I/O; accumulation is backend-specific
     bool end2end = false;    // YOLO26-style NMS-free head (one2one)
 };
 
@@ -148,8 +148,13 @@ public:
     virtual std::vector<Timing> timings() const { return {}; }
 };
 
-// cpu_target for the built-in CPU backend: -1=auto, 0=AVX-512, 1=AVX2, 2=SSE4.2.
-std::unique_ptr<Backend> make_cpu_backend(int threads, int cpu_target = -1);
+// cpu_target for the built-in CPU backend: -1=auto; explicit targets are architecture specific
+// (x86: 0=AVX-512, 1=AVX2, 2=SSE4.2; AArch64: 0=NEON) and can be enumerated with
+// cpu_target_count()/cpu_target_name()/cpu_target_isa() in cpu_kernels.h.
+// fp16 selects the half-storage CPU path (AArch64 only). AArch64 targets Armv8.2-A + FEAT_FP16
+// (minimum Cortex-A55) and uses native fp16 FMA accumulation (YOLO_CPU_F16_ACC=0 falls back to
+// fp32 accumulation). Other architectures keep running fp32.
+std::unique_ptr<Backend> make_cpu_backend(int threads, int cpu_target = -1, bool fp16 = false);
 #ifdef YOLO_ONEDNN
 std::unique_ptr<Backend> make_onednn_backend(int threads);
 #endif
@@ -176,6 +181,12 @@ struct VulkanDeviceInfo {
 };
 // every Vulkan device the loader can see, with the capabilities this backend cares about
 std::vector<VulkanDeviceInfo> vulkan_devices();
+#endif
+#ifdef YOLO_RKNPU
+// AXRKNPU backend. The RK356x NPU only has an FP16 compute path, so this backend always runs
+// FP16 regardless of Meta::fp16 / --fp16; weights and activations are converted at the host
+// boundary and every operator computes in FP16. YOLO_RKNPU_NODE selects an explicit DRM node.
+std::unique_ptr<Backend> make_rknpu_backend();
 #endif
 
 // build the IR from a .pt module tree; loads weights into model

@@ -45,6 +45,7 @@ uv pip install --python .venv\Scripts\python.exe -e python
 .\tools\build.ps1 -Target yolo_capi -Backends hip
 .\tools\build.ps1 -Target yolo_capi -Backends onednn
 .\tools\build.ps1 -Target yolo_capi -Backends vulkan,hip
+.\tools\build.ps1 -Target yolo_capi -Backends rknpu
 ```
 
 产物：
@@ -60,10 +61,10 @@ build\Release\yolocpp.dll
 | 参数 | 默认值 | 说明 |
 |---|---:|---|
 | `model` | 必填 | `.pt` 模型路径 |
-| `backend` | `"cpu"` | `"cpu"`、`"hip"`、`"vulkan"`，或编译了 oneDNN 时的 `"onednn"`；`"vk"` / `"dnnl"` 是别名 |
+| `backend` | `"cpu"` | `"cpu"`、`"hip"`、`"vulkan"`、`"rknpu"`，或编译了 oneDNN 时的 `"onednn"`；`"vk"` / `"dnnl"` / `"rknn"` 是别名 |
 | `threads` | `0` | 内置 CPU：`0` 使用硬件并发数；oneDNN 使用运行时默认值，除非设置了 `cpu_mask` |
-| `fp16` | `False` | fp16 存储/计算开关；内置 CPU 会提示并回退 fp32 |
-| `device` | `-1` | 内置 CPU：`-1/0/1/2` 选择 SIMD 档位；Vulkan：设备索引或 `DeviceInfo`；HIP/oneDNN 当前忽略此值 |
+| `fp16` | `False` | fp16 存储/计算开关；AArch64 内置 CPU 最低目标 Cortex-A55（Armv8.2-A + FEAT_FP16），默认 fp16 FMA 累加，`YOLO_CPU_F16_ACC=0` 回退 fp32 累加；x86 内置 CPU 会提示并回退 fp32；`backend="rknpu"` 时强制为 `True`（RK356x NPU 只有 FP16 计算路径） |
+| `device` | `-1` | 内置 CPU：`-1=auto`，或 `list_devices(include_cpu=True)` 返回的目标索引（x86 为 0/1/2，AArch64 为 0=NEON）；Vulkan：设备索引或 `DeviceInfo`；HIP/oneDNN/RKNPU 当前忽略此值 |
 | `cpu_mask` | `None` | 仅 oneDNN：`int` 或 hex/dec 字符串，临时设置 `YOLO_CPU_MASK`，绑定进程亲和性并按掩码位数覆盖线程数 |
 
 设备在后端创建 `YOLO` 对象时绑定；`device=-1` 表示自动选择。
@@ -76,11 +77,11 @@ for d in targets:
     print(d.backend, d.index, d.name, d.type, d.isa)
 
 gpu = next((d for d in targets if d.backend != "cpu"), None)
-target = gpu or next(d for d in targets if d.backend == "cpu" and d.isa == "avx512")
+target = gpu or next(d for d in targets if d.backend == "cpu" and d.index == 0)
 model = yolocpp.YOLO("models/yolov8n.pt", backend=target.backend, device=target)
 ```
 
-`list_devices()` 默认只枚举 Vulkan 设备；`include_cpu=True` 会追加三个 CPU 设备：
+`list_devices()` 默认只枚举 Vulkan 设备；`include_cpu=True` 会通过 C ABI `yolo_cpu_targets` 追加当前架构编译进库的 CPU 目标。RKNPU 设备不通过 `list_devices()` 枚举，直接使用 `backend="rknpu"`（`device=-1`）；需要指定 DRM 节点时在进程环境里设置 `YOLO_RKNPU_NODE=/dev/dri/card1`。x86 构建有三个：
 
 | 名称 | backend | index | isa |
 |---|---|---:|---|
@@ -88,8 +89,14 @@ model = yolocpp.YOLO("models/yolov8n.pt", backend=target.backend, device=target)
 | `CPU (AVX2)` | `cpu` | `1` | `avx2` |
 | `CPU (SSE4.2)` | `cpu` | `2` | `sse4.2` |
 
+AArch64 构建有一个：
+
+| 名称 | backend | index | isa |
+|---|---|---:|---|
+| `CPU (NEON)` | `cpu` | `0` | `neon` |
+
 每个 `DeviceInfo` 都带 `backend`、`index` 和 `isa` 字段，可直接传给 `YOLO(..., device=target)`。
-没有编入 Vulkan 时，默认 `list_devices()` 返回空列表，`list_devices(include_cpu=True)` 返回三个 CPU 目标。
+没有编入 Vulkan 时，默认 `list_devices()` 返回空列表，`list_devices(include_cpu=True)` 返回当前架构的 CPU 目标。
 
 ## 输入
 
@@ -128,7 +135,7 @@ model = yolocpp.YOLO("models/yolov8n.pt", backend=target.backend, device=target)
 
 ## CPU 设备与 SIMD 档位
 
-AVX-512、AVX2 和 SSE4.2 不作为函数参数，而是作为独立的 CPU 设备：
+CPU 目标不作为函数参数，而是由 `list_devices(include_cpu=True)` 返回的独立设备。x86 上是 AVX-512、AVX2、SSE4.2，AArch64 上是 NEON：
 
 ```python
 import yolocpp
@@ -136,16 +143,16 @@ import yolocpp
 targets = [d for d in yolocpp.list_devices(include_cpu=True) if d.backend == "cpu"]
 by_isa = {d.isa: d for d in targets}
 
-model_avx512 = yolocpp.YOLO("models/yolov8n.pt", backend="cpu", device=by_isa["avx512"])
-model_avx2 = yolocpp.YOLO("models/yolov8n.pt", backend="cpu", device=by_isa["avx2"])
-model_sse42 = yolocpp.YOLO("models/yolov8n.pt", backend="cpu", device=by_isa["sse4.2"])
+model = yolocpp.YOLO("models/yolov8n.pt", backend="cpu", device=targets[0])
+# 需要指定档位时按 isa 选取，例如 x86 的 by_isa["avx512"] 或 AArch64 的 by_isa["neon"]
 ```
 
-- CPU `device` 编码：`-1=auto`、`0=AVX-512`、`1=AVX2`、`2=SSE4.2`；
-- 显式选择 SSE4.2 而 CPU 不支持时直接报错；选择 AVX-512/AVX2 时只向更低 SIMD 档位回退，不再提供 scalar 内核；实际选中的内核显示在 backend 名称中；
-- 每个 CPU backend 实例持有自己的 kernel 选择，同一进程中可以同时创建 AVX-512 和 AVX2 实例；
-- CLI 的 `--avx512 0|1` 映射到 CPU 设备目标，`--no-avx512` 等价于 `--avx512 0`；
-- `YOLO_CPU=avx512|avx2|sse4.2` 只作为 `device=-1/auto` 的调试覆盖，显式 CPU 设备优先生效；
+- CPU `device` 编码：`-1=auto`；x86 为 `0=AVX-512`、`1=AVX2`、`2=SSE4.2`；AArch64 为 `0=NEON`；
+- x86 显式选择 SSE4.2 而 CPU 不支持时直接报错；选择 AVX-512/AVX2 时只向更低 SIMD 档位回退，不再提供 scalar 内核；AArch64 的 NEON/FP16 最低目标为 Cortex-A55（Armv8.2-A + FEAT_FP16），目标文件可含 FP16 算术指令；实际选中的内核显示在 backend 名称中；
+- 每个 CPU backend 实例持有自己的 kernel 选择，同一进程中可以同时创建不同目标或 fp16/fp32 实例；
+- AArch64 CPU 的 `fp16=True` 使用 fp16 存储，默认用 fp16 FMA 累加（最低 Cortex-A55）；`YOLO_CPU_F16_ACC=0` 改用 fp32 累加；x86 CPU 仍回退 fp32；
+- CLI 用 `--cpu <isa>` 选择 CPU 目标；x86 的 `--avx512 0|1` 和 `--no-avx512` 仍可用，AArch64 上传入会报错；
+- `YOLO_CPU` 只作为 `device=-1/auto` 的调试覆盖（x86：`avx512|avx2|sse4.2`，AArch64：`neon`），显式 CPU 设备优先生效；
 - `onednn` 后端的 ISA 选择由其自身配置控制。
 
 ## 结果
@@ -203,8 +210,8 @@ $env:YOLO_CPP_DLL_DIRS = "D:\Data\rocm-10.4\bin"
 
 | Python | C ABI |
 |---|---|
-| `YOLO(...)` | `yolo_open_ex2(model, backend, threads, fp16, device)`；CPU `device` 编码 `-1/0/1/2`，传入 `cpu_mask` 时临时设置 `YOLO_CPU_MASK` |
-| `list_devices(include_cpu=...)` | `yolo_list_devices(buf, len)`；CPU 目标由 Python 侧追加 |
+| `YOLO(...)` | `yolo_open_ex2(model, backend, threads, fp16, device)`；CPU `device` 为 `-1` 或 `yolo_cpu_targets` 的索引，传入 `cpu_mask` 时临时设置 `YOLO_CPU_MASK` |
+| `list_devices(include_cpu=...)` | `yolo_list_devices(buf, len)` 与 `yolo_cpu_targets(buf, len)`（`include_cpu=True` 时追加 CPU 目标） |
 | `model.names` / `nc` / `imgsz` / `end2end` / `max_det_default` | `yolo_names` / `yolo_meta` |
 | `model(...)` | `yolo_detect(...)` |
 | `model.output_shapes()` / `model.raw_outputs()` | `yolo_output_count` / `yolo_output_shape` / `yolo_output_data` |

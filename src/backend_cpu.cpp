@@ -13,7 +13,15 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <vector>
+
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64__)
+#include <arm_neon.h>
+#define YOLO_CPU_NEON 1
+#else
+#define YOLO_CPU_NEON 0
+#endif
 
 namespace yolo {
 
@@ -25,7 +33,13 @@ namespace yolo {
 // dispatch itself (it was worth several ms per frame at 16 threads).
 #if defined(_MSC_VER)
 #include <intrin.h>
+#if defined(_M_ARM64)
+#define CPU_PAUSE() __yield()
+#else
 #define CPU_PAUSE() _mm_pause()
+#endif
+#elif defined(__aarch64__) || defined(__arm64__)
+#define CPU_PAUSE() __asm__ volatile("yield" ::: "memory")
 #else
 #define CPU_PAUSE() __builtin_ia32_pause()
 #endif
@@ -129,7 +143,8 @@ private:
 #endif
 // Generic NCHW transpose fallback. MSVC 19.44 can select AVX-512VL for an auto-vectorized
 // 64-bit multiply even under /arch:SSE2, so this rarely used path is kept unvectorized.
-static void transpose_generic_fallback(const float* x, float* y, const int64_t dims[4], const int64_t odim[4],
+template <typename T>
+static void transpose_generic_fallback(const T* x, T* y, const int64_t dims[4], const int64_t odim[4],
                                        const int64_t instride[4], const int perm[4], int64_t total) {
     for (int64_t i = 0; i < total; i++) {
         int64_t rem = i, idx[4];
@@ -145,31 +160,132 @@ static void transpose_generic_fallback(const float* x, float* y, const int64_t d
 #if defined(_MSC_VER) && defined(NDEBUG)
 #pragma optimize("", on)
 #endif
+
+// Element storage traits: fp32 stores float directly, fp16 stores IEEE binary16 in uint16_t and
+// converts around the fp32 compute. Every node's input/output is therefore rounded to fp16.
+template <typename T>
+struct CpuElem;
+template <>
+struct CpuElem<float> {
+    static inline float read(float v) { return v; }
+    static inline float write(float v) { return v; }
+};
+template <>
+struct CpuElem<uint16_t> {
+    static inline float read(uint16_t v) { return fp16_to_fp32(v); }
+    static inline uint16_t write(float v) { return fp32_to_fp16(v); }
+};
+
+#if YOLO_CPU_NEON
+namespace {
+
+static inline float32x4_t neon_exp128(float32x4_t x) {
+    const float32x4_t ln2 = vdupq_n_f32(0.6931471805599453f);
+    x = vmaxq_f32(vdupq_n_f32(-87.f), vminq_f32(vdupq_n_f32(88.f), x));
+    const int32x4_t ni = vcvtnq_s32_f32(vmulq_f32(x, vdupq_n_f32(1.4426950408889634f)));
+    const float32x4_t n = vcvtq_f32_s32(ni);
+    const float32x4_t z = vsubq_f32(x, vmulq_f32(n, ln2));
+    float32x4_t p = vdupq_n_f32(1.9875691500e-4f);
+    p = vfmaq_f32(vdupq_n_f32(1.3981999507e-3f), p, z);
+    p = vfmaq_f32(vdupq_n_f32(8.3334519073e-3f), p, z);
+    p = vfmaq_f32(vdupq_n_f32(4.1665795894e-2f), p, z);
+    p = vfmaq_f32(vdupq_n_f32(1.6666665459e-1f), p, z);
+    p = vfmaq_f32(vdupq_n_f32(5.0000001201e-1f), p, z);
+    const float32x4_t zz = vmulq_f32(z, z);
+    p = vaddq_f32(vfmaq_f32(z, p, zz), vdupq_n_f32(1.f));
+    const int32x4_t ei = vshlq_n_s32(vaddq_s32(ni, vdupq_n_s32(127)), 23);
+    return vmulq_f32(p, vreinterpretq_f32_s32(ei));
+}
+
+static inline float32x4_t neon_silu128(float32x4_t v) {
+    const float32x4_t e = neon_exp128(vnegq_f32(v));
+    const float32x4_t d = vaddq_f32(vdupq_n_f32(1.f), e);
+    float32x4_t r = vrecpeq_f32(d);
+    r = vmulq_f32(r, vsubq_f32(vdupq_n_f32(2.f), vmulq_f32(d, r)));
+    r = vmulq_f32(r, vsubq_f32(vdupq_n_f32(2.f), vmulq_f32(d, r)));
+    return vmulq_f32(v, r);
+}
+
+static inline float32x4_t neon_sigmoid128(float32x4_t v) {
+    const float32x4_t e = neon_exp128(vnegq_f32(v));
+    const float32x4_t d = vaddq_f32(vdupq_n_f32(1.f), e);
+    float32x4_t r = vrecpeq_f32(d);
+    r = vmulq_f32(r, vsubq_f32(vdupq_n_f32(2.f), vmulq_f32(d, r)));
+    r = vmulq_f32(r, vsubq_f32(vdupq_n_f32(2.f), vmulq_f32(d, r)));
+    return r;
+}
+
+static inline float32x4_t neon_ld_h4(const uint16_t* p) {
+    return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(p)));
+}
+static inline void neon_st_h4(uint16_t* p, float32x4_t v) {
+    vst1_u16(p, vreinterpret_u16_f16(vcvt_f16_f32(v)));
+}
+static inline float16x8_t neon_ld_h8(const uint16_t* p) { return vreinterpretq_f16_u16(vld1q_u16(p)); }
+static inline void neon_st_h8(uint16_t* p, float16x8_t v) { vst1q_u16(p, vreinterpretq_u16_f16(v)); }
+
+}  // namespace
+#endif
+
+template <typename T>
+static const CpuKernelsT<T>& select_cpu_kernels(int cpu_target) {
+    if constexpr (std::is_same_v<T, float>) return cpu_select_kernels(cpu_target);
+    else return cpu_select_kernels16(cpu_target);
+}
+
 // C[oc][m] += W[oc][k] * A[k][m], blocked to keep the C tile in L1.
 // A is the im2col matrix in [K][M] layout, W is [OC][K] (natural conv layout).
-class CpuBackend : public Backend {
+template <typename T>
+class CpuBackendT : public Backend {
 public:
-    explicit CpuBackend(int threads, int cpu_target)
-        : kernels_(&cpu_select_kernels(cpu_target)),
+    using E = CpuElem<T>;
+    explicit CpuBackendT(int threads, int cpu_target)
+        : kernels_(&select_cpu_kernels<T>(cpu_target)),
           pool_(std::make_unique<Pool>(threads > 0 ? threads : (int)std::thread::hardware_concurrency())) {}
 
     const char* name() const override { return name_.c_str(); }
 
     void prepare(Model& m) override {
         model_ = &m;
-        name_ = std::string("cpu (") + kernels_->name + ", " + cpu_isa_report() + ", fp32)";
-        if (getenv("YOLO_INFO")) fprintf(stderr, "cpu isa: %s -> kernels: %s\n", cpu_isa_report().c_str(), kernels_->name);
-        if (m.meta.fp16)
-            fprintf(stderr, "note: cpu backend has no fp16 storage; running fp32 (--fp16 is for onednn/hip/vulkan)\n");
+        constexpr bool half_storage = std::is_same_v<T, uint16_t>;
+        name_ = std::string("cpu (") + kernels_->name + ", " + cpu_isa_report() + ", " +
+                (half_storage ? (kernels_->f16_acc ? "fp16 storage, f16 acc" : "fp16 storage, f32 acc") : "fp32") + ")";
+        if (getenv("YOLO_INFO"))
+            fprintf(stderr, "cpu isa: %s -> kernels: %s (precision: %s%s)\n", cpu_isa_report().c_str(), kernels_->name,
+                    half_storage ? "fp16 storage, " : "fp32",
+                    half_storage ? (kernels_->f16_acc ? "f16 acc" : "f32 acc") : "");
         // Activations belong to the backend, not to Model: the IR is shared read-only state,
         // and two CPU backends in one process (e.g. --compare) must not clobber each other.
         act_.assign(m.tensors.size(), {});
+        w_.assign(m.tensors.size(), {});
         for (size_t i = 0; i < m.tensors.size(); i++) {
             const Tensor& t = m.tensors[i];
-            if (t.kind == TensorKind::Weight || t.kind == TensorKind::Bias) continue;
-            act_[i].assign((size_t)t.desc.elems(), 0.f);
+            if (t.kind == TensorKind::Weight || t.kind == TensorKind::Bias) {
+                if constexpr (half_storage) {
+                    w_[i].resize(t.host.size());
+                    for (size_t k = 0; k < t.host.size(); k++) w_[i][k] = fp32_to_fp16(t.host[k]);
+                }
+                continue;
+            }
+            act_[i].assign((size_t)t.desc.elems(), T{});
         }
-        col_.assign(max_col_elems(m) + 64, 0.f);
+        if (kernels_->w_packed) {
+            wp_.assign(m.tensors.size(), {});
+            for (const auto& nd : m.g.nodes) {
+                if (nd.op != Op::Conv) continue;
+                const int wtid = nd.in[1];
+                if (!wp_[(size_t)wtid].empty()) continue;
+                const TensorDesc& wd = m.T(wtid).desc;
+                if constexpr (half_storage) {
+                    auto packed = pack_conv_weights_f16(w_[(size_t)wtid].data(), wd.c, wd.h * wd.w, nd.conv.groups);
+                    wp_[(size_t)wtid].assign(packed.begin(), packed.end());
+                } else {
+                    auto packed = pack_conv_weights_f32(m.T(wtid).host.data(), wd.c, wd.h * wd.w, nd.conv.groups);
+                    wp_[(size_t)wtid].assign(packed.begin(), packed.end());
+                }
+            }
+        }
+        col_.assign(max_col_elems(m) + 64, T{});
         {
             size_t need = 0;
             double conv_macs = 0.0;
@@ -192,20 +308,20 @@ public:
                     need = std::max(need, (size_t)2 * ci.c * (size_t)(ci.h + ca.kh) * nh);
                 }
             }
-            xp_ = std::vector<float>(std::min<size_t>(need, (size_t)192 << 20), 0.f);
+            xp_ = std::vector<T>(std::min<size_t>(need, (size_t)192 << 20), T{});
             xp_valid = need > 0 && need <= ((size_t)192 << 20);
             if (getenv("YOLO_INFO"))
-                fprintf(stderr, "padded input: %.1f MB%s\n", (double)xp_.size() * sizeof(float) / 1048576.0,
+                fprintf(stderr, "padded input: %.1f MB%s\n", (double)xp_.size() * sizeof(T) / 1048576.0,
                         xp_valid ? "" : " (too large, im2col stays scalar)");
             const char* wv = getenv("YOLO_WINO");
             const bool wino_kernels = kernels_->wino_in16 != nullptr && kernels_->wino_out16 != nullptr;
-            wino_on_ = (wv && *wv) ? (std::atoi(wv) != 0)
-                                   : (wino_kernels && 2.0 * conv_macs >= 180.0e9);
+            wino_on_ = std::is_same_v<T, float> &&
+                       ((wv && *wv) ? (std::atoi(wv) != 0) : (wino_kernels && 2.0 * conv_macs >= 180.0e9));
             if (getenv("YOLO_INFO"))
                 fprintf(stderr, "winograd: %s (conv %.1f GFLOP)\n", wino_on_ ? "on" : "off",
                         2.0 * conv_macs / 1e9);
         }
-        prepare_winograd(m);
+        if constexpr (std::is_same_v<T, float>) prepare_winograd(m);
     }
 
     // ---- Winograd F(2x3) -------------------------------------------------
@@ -260,6 +376,7 @@ public:
     }
 
     void prepare_winograd(Model& m) {
+        if constexpr (std::is_same_v<T, float>) {
         size_t max_v = 0, max_m = 0, max_oc = 8, max_ic = 1;
         int ncand = 0;
         for (auto& nd : m.g.nodes) {
@@ -274,8 +391,19 @@ public:
             max_oc = std::max<size_t>(max_oc, (size_t)od.c);
             max_ic = std::max<size_t>(max_ic, (size_t)in.c);
             auto& u = wu_[nd.in[1]];
-            u.assign((size_t)16 * od.c * in.c, 0.f);
-            wino_weight(m.T(nd.in[1]).host.data(), od.c, in.c, u.data());
+            if (kernels_->w_packed) {
+                const int oc_pad = ((od.c + 3) / 4) * 4;
+                std::vector<float> flat((size_t)16 * od.c * in.c);
+                wino_weight(m.T(nd.in[1]).host.data(), od.c, in.c, flat.data());
+                u.assign((size_t)16 * oc_pad * in.c, 0.f);
+                for (int p = 0; p < 16; p++) {
+                    auto packed = pack_conv_weights_f32(flat.data() + (size_t)p * od.c * (size_t)in.c, od.c, in.c, 1);
+                    std::copy(packed.begin(), packed.end(), u.begin() + (size_t)p * oc_pad * (size_t)in.c);
+                }
+            } else {
+                u.assign((size_t)16 * od.c * in.c, 0.f);
+                wino_weight(m.T(nd.in[1]).host.data(), od.c, in.c, u.data());
+            }
             ncand++;
         }
         // Sized for the group-blocked pipelining below, but never smaller than what one
@@ -288,10 +416,12 @@ public:
         if (getenv("YOLO_INFO"))
             fprintf(stderr, "winograd: %d eligible convs, scratch %.1f MB\n", ncand,
                     (double)(max_v + max_m) * sizeof(float) / 1048576.0);
+        }
     }
 
     // one 2x2 output patch: y = A^T (U . V) A, written with bias (activation is fused afterwards)
     void do_conv_winograd(Model& m, const Node& nd, const TensorDesc& in, const TensorDesc& od) {
+        if constexpr (std::is_same_v<T, float>) {
         const ConvAttrs a = nd.conv;
         const float* X = act(nd.in[0]);
         const float* B = m.T(nd.in[2]).host.data();
@@ -393,6 +523,7 @@ public:
             });
 
             // phase 2: 16 pointwise GEMMs through the same kernel the direct path uses
+            const size_t wplane = (kernels_->w_packed ? (size_t)((OC + 3) / 4) * 4 : (size_t)OC) * (size_t)IC;
             par(16 * gb, [&](int q) {
                 const int p = q / gb, bl = q % gb;
                 const int b = g0 + bl;
@@ -400,7 +531,7 @@ public:
                 const int mn = std::min(64, ntiles - t0);
                 const float* vt = V + ((size_t)(p * gb + bl) * IC) * 64;
                 float* mt = M + (size_t)p * mstride;
-                kin.gemm(U + (size_t)p * OC * IC, vt, mt, OC, gtiles, IC, wzero_.data(), bl * 64, mn, 0, 64);
+                kin.gemm(U + (size_t)p * wplane, vt, mt, OC, gtiles, IC, wzero_.data(), bl * 64, mn, 0, 64);
             });
 
             // phase 3: inverse transform + bias, vectorised over 16 tiles of one output
@@ -479,11 +610,18 @@ public:
                 if (i1 > i0) kernels_->silu_inplace(Y + i0, i1 - i0);
             });
         }
+        }
     }
 
 
     void set_input(int tid, const float* data) override {
-        std::memcpy(act(tid), data, sizeof(float) * (size_t)n(tid));
+        T* dst = act(tid);
+        const int64_t total = n(tid);
+        if constexpr (std::is_same_v<T, float>) {
+            std::memcpy(dst, data, sizeof(float) * (size_t)total);
+        } else {
+            for (int64_t i = 0; i < total; i++) dst[i] = fp32_to_fp16(data[i]);
+        }
     }
 
     void run() override {
@@ -494,11 +632,17 @@ public:
             const double t0 = now_ms();
             compute(m, nd);
             if (trace) {
-                const float* p = act(nd.out[0]);
+                const T* p = act(nd.out[0]);
                 const int64_t t = model_->D(nd.out[0]).elems();
                 const int64_t stride = std::max<int64_t>(1, t / 4096);
                 double sum = 0; float mn = 1e30f, mx = -1e30f; int64_t cnt = 0;
-                for (int64_t i = 0; i < t; i += stride) { sum += p[i]; mn = std::min(mn, p[i]); mx = std::max(mx, p[i]); cnt++; }
+                for (int64_t i = 0; i < t; i += stride) {
+                    const float v = E::read(p[i]);
+                    sum += v;
+                    mn = std::min(mn, v);
+                    mx = std::max(mx, v);
+                    cnt++;
+                }
                 fprintf(stderr, "  %-9s %-24s mean=%8.4f min=%8.4f max=%8.4f\n", op_name(nd.op), nd.name.c_str(),
                         sum / (double)cnt, mn, mx);
             }
@@ -507,7 +651,13 @@ public:
     }
 
     void get(int tid, float* dst) override {
-        std::memcpy(dst, act(tid), sizeof(float) * (size_t)n(tid));
+        const T* src = act(tid);
+        const int64_t total = n(tid);
+        if constexpr (std::is_same_v<T, float>) {
+            std::memcpy(dst, src, sizeof(float) * (size_t)total);
+        } else {
+            for (int64_t i = 0; i < total; i++) dst[i] = fp16_to_fp32(src[i]);
+        }
     }
 
     std::vector<Timing> timings() const override { return timings_; }
@@ -532,7 +682,11 @@ private:
     }
 
     void par(int count, const std::function<void(int)>& fn) { pool_->run(count, fn); }
-    float* act(int tid) { return act_[(size_t)tid].data(); }
+    T* act(int tid) { return act_[(size_t)tid].data(); }
+    const T* weight(int tid) const {
+        if constexpr (std::is_same_v<T, uint16_t>) return w_[(size_t)tid].data();
+        else return model_->T(tid).host.data();
+    }
     int64_t n(int tid) const { return model_->D(tid).elems(); }
 
     void compute(Model& m, const Node& nd) {
@@ -559,16 +713,16 @@ private:
     void do_conv(Model& m, const Node& nd) {
         const TensorDesc in = m.D(nd.in[0]);
         const TensorDesc od = m.D(nd.out[0]);
-        const float* W = m.T(nd.in[1]).host.data();
-        const float* B = m.T(nd.in[2]).host.data();
-        const float* X = act(nd.in[0]);
+        const T* W = weight(nd.in[1]);
+        const T* B = weight(nd.in[2]);
+        const T* X = act(nd.in[0]);
         const ConvAttrs a = nd.conv;
         const int M = od.h * od.w;
         const int OCg = od.c / a.groups;
         const int ICg = in.c / a.groups;
         const int K = ICg * a.kh * a.kw;
         const WriteTarget wt = conv_write_target(m, nd);  // Concat sink or own tensor
-        float* Y = act(wt.tid) + wt.elem_off;
+        T* Y = act(wt.tid) + wt.elem_off;
 
         // Winograd F(2x3) for the 3x3 stride-1 group (62% of conv time on yolov8n)
         if (wu_.count(nd.in[1])) {
@@ -590,10 +744,10 @@ private:
                 const int c1 = std::min(C, c0 + per);
                 const int IH = in.h, IW = in.w;
                 for (int c = c0; c < c1; c++) {
-                    const float* src = X + (size_t)c * IH * IW;
-                    const float* wp = W + (size_t)c * a.kh * a.kw;
-                    float* dst = Y + (size_t)c * M;
-                    const float bc = B[c];
+                    const T* src = X + (size_t)c * IH * IW;
+                    const T* wp = W + (size_t)c * a.kh * a.kw;
+                    T* dst = Y + (size_t)c * M;
+                    const float bc = E::read(B[c]);
                     for (int oy = 0; oy < od.h; oy++) {
                         for (int ox = 0; ox < od.w; ox++) {
                             float s = bc;
@@ -602,11 +756,12 @@ private:
                                 if (iy < 0 || iy >= IH) continue;
                                 for (int kx = 0; kx < a.kw; kx++) {
                                     const int ix = ox * a.sw - a.pw + kx * a.dw;
-                                    if (ix >= 0 && ix < IW) s += src[(size_t)iy * IW + ix] * wp[ky * a.kw + kx];
+                                    if (ix >= 0 && ix < IW)
+                                        s += E::read(src[(size_t)iy * IW + ix]) * E::read(wp[ky * a.kw + kx]);
                                 }
                             }
                             if (a.act == 1) s = s / (1.f + std::exp(-s));
-                            dst[(size_t)oy * od.w + ox] = s;
+                            dst[(size_t)oy * od.w + ox] = E::write(s);
                         }
                     }
                 }
@@ -621,22 +776,22 @@ private:
                 const int g = oc / OCg, ocl = oc % OCg;
                 for (int oy = 0; oy < od.h; oy++)
                     for (int ox = 0; ox < od.w; ox++) {
-                        float s = B[oc];
+                        float s = E::read(B[oc]);
                         for (int ic = 0; ic < ICg; ic++) {
-                            const float* src = X + ((size_t)(g * ICg + ic) * in.h) * in.w;
-                            const float* wp = W + ((size_t)oc * ICg + ic) * (a.kh * a.kw);
+                            const T* src = X + ((size_t)(g * ICg + ic) * in.h) * in.w;
+                            const T* wp = W + ((size_t)oc * ICg + ic) * (a.kh * a.kw);
                             for (int ky = 0; ky < a.kh; ky++) {
                                 const int iy = oy * a.sh - a.ph + ky * a.dh;
                                 if (iy < 0 || iy >= in.h) continue;
                                 for (int kx = 0; kx < a.kw; kx++) {
                                     const int ix = ox * a.sw - a.pw + kx * a.dw;
                                     if (ix < 0 || ix >= in.w) continue;
-                                    s += src[(size_t)iy * in.w + ix] * wp[ky * a.kw + kx];
+                                    s += E::read(src[(size_t)iy * in.w + ix]) * E::read(wp[ky * a.kw + kx]);
                                 }
                             }
                         }
                         if (a.act == 1) s = s / (1.f + std::exp(-s));
-                        Y[(size_t)oc * M + (size_t)oy * od.w + ox] = s;
+                        Y[(size_t)oc * M + (size_t)oy * od.w + ox] = E::write(s);
                     }
             }
             return;
@@ -645,10 +800,17 @@ private:
         const int ntiles = (M + 63) / 64;
         const int ob_blocks = (OCg + 7) / 8;
         for (int g = 0; g < a.groups; g++) {
-            float* A = col_.data();
-            const float* Wg = W + (size_t)g * OCg * K;
-            float* Yg = Y + (size_t)g * OCg * M;
-            const float* bg = B + (size_t)g * OCg;
+            T* A = col_.data();
+            const T* Wg;
+            if (kernels_->w_packed) {
+                constexpr int kBlock = std::is_same_v<T, uint16_t> ? 8 : 4;
+                const int oc_pad = ((OCg + kBlock - 1) / kBlock) * kBlock;
+                Wg = wp_[(size_t)nd.in[1]].data() + (size_t)g * (size_t)oc_pad * (size_t)K;
+            } else {
+                Wg = W + (size_t)g * OCg * K;
+            }
+            T* Yg = Y + (size_t)g * OCg * M;
+            const T* bg = B + (size_t)g * OCg;
             // Input rows padded once per layer (zeros outside the image), so im2col becomes a
             // handful of memcpys instead of a bounds-checked scalar loop: for stride 1 the
             // source of A[k][j] is contiguous in j whenever the tile stays inside one row.
@@ -687,19 +849,19 @@ private:
                 par(ncp, [&](int q) {
                     const int c0 = q * in.c / ncp, c1 = (q + 1) * in.c / ncp;
                     for (int ic = c0; ic < c1; ic++) {
-                        const float* src = X + (size_t)ic * in.h * in.w;
-                        float* dstp = xp_.data() + (size_t)ic * xp_rows * xp_row;
+                        const T* src = X + (size_t)ic * in.h * in.w;
+                        T* dstp = xp_.data() + (size_t)ic * xp_rows * xp_row;
                         for (int ry = 0; ry < xp_rows; ry++) {
                             const int iy = ry - a.ph;
-                            float* row = dstp + (size_t)ry * xp_row;
+                            T* row = dstp + (size_t)ry * xp_row;
                             if (iy < 0 || iy >= in.h) {
-                                std::memset(row, 0, sizeof(float) * (size_t)need_cols);
+                                std::memset(row, 0, sizeof(T) * (size_t)need_cols);
                                 continue;
                             }
-                            if (a.pw) std::memset(row, 0, sizeof(float) * (size_t)a.pw);
-                            std::memcpy(row + a.pw, src + (size_t)iy * in.w, sizeof(float) * (size_t)in.w);
+                            if (a.pw) std::memset(row, 0, sizeof(T) * (size_t)a.pw);
+                            std::memcpy(row + a.pw, src + (size_t)iy * in.w, sizeof(T) * (size_t)in.w);
                             const int rest = need_cols - a.pw - in.w;
-                            if (rest > 0) std::memset(row + a.pw + in.w, 0, sizeof(float) * (size_t)rest);
+                            if (rest > 0) std::memset(row + a.pw + in.w, 0, sizeof(T) * (size_t)rest);
                         }
                     }
                 });
@@ -710,29 +872,30 @@ private:
                 par(ncp, [&](int q) {
                     const int c0 = q * in.c / ncp, c1 = (q + 1) * in.c / ncp;
                     for (int ic = c0; ic < c1; ic++) {
-                        const float* src = X + (size_t)ic * in.h * in.w;
+                        const T* src = X + (size_t)ic * in.h * in.w;
                         for (int ry = 0; ry < s2_rows; ry++) {
                             const int iy = ry - a.ph;
-                            float* pe = xp_.data() + ((size_t)ic * s2_rows + ry) * 2 * s2_nh;
-                            float* po = pe + s2_nh;
+                            T* pe = xp_.data() + ((size_t)ic * s2_rows + ry) * 2 * s2_nh;
+                            T* po = pe + s2_nh;
                             if (iy < 0 || iy >= in.h) {
-                                std::memset(pe, 0, sizeof(float) * (size_t)(2 * s2_nh));
+                                std::memset(pe, 0, sizeof(T) * (size_t)(2 * s2_nh));
                                 continue;
                             }
-                            const float* row = src + (size_t)iy * in.w;
+                            const T* row = src + (size_t)iy * in.w;
                             // one pass over the half-row; the two bounds tests only matter at
                             // the two ends and cost far less than the 9x im2col they replace
                             for (int i = 0; i < s2_nh; i++) {
                                 const int ce = 2 * (i - 1), co = ce + 1;
-                                pe[i] = (ce >= 0 && ce < in.w) ? row[ce] : 0.f;
-                                po[i] = (co >= 0 && co < in.w) ? row[co] : 0.f;
+                                pe[i] = (ce >= 0 && ce < in.w) ? row[ce] : T{};
+                                po[i] = (co >= 0 && co < in.w) ? row[co] : T{};
                             }
                         }
                     }
                 });
             }
             // Implicit GEMM: read the padded input through koff[] and never materialise A.
-            // Only where the tile is one whole output row (od.w % 16 == 0) so there is no
+            // Only where the tile is one whole output row (od.w % 8 == 0 so the NEON j tiles
+            // have no scalar tail) so there is no
             // scalar tail and no row-segment splitting. Measured: relaxing to od.w % 8 (which adds
             static const bool ig_off = [] {
                 const char* v = getenv("YOLO_IG");
@@ -741,14 +904,18 @@ private:
             // the 40x40 layers) is far worse (v8n 15.9 -> 21.7 ms) because their 40 px rows leave
             // 8 columns on the scalar tail.
             const auto kin_ig = ig_off ? nullptr : kernels_->conv_gemm;
+            // fp16-accumulate kernels have an 8-lane vector body and a 4-column tail; keep the
+            // implicit path to widths that hit only the vector body. The fp32-accumulate kernels
+            // have 16/8/4-wide tiles and can take any multiple of 4.
+            const bool row_ok = (od.w % 8) == 0 || (!kernels_->f16_acc && (od.w % 4) == 0);
             // The padded-row path below is opt-in: for od.w = 40 and 20 the 32-wide padding
             // wastes 1.6x the j-lanes, which is roughly what the avoided im2col traffic costs.
             // One tile == one whole output row, so A is never materialised. This needs
-            // od.w % 16 == 0: otherwise the kernel's j-tail goes scalar. A padded-row variant
+            // od.w % 8 == 0: otherwise the kernel's j-tail goes scalar. A padded-row variant
             // (write a 32-aligned row into a scratch, copy the valid columns out) was built and
             // measured at +0.1% - the 1.6x padding waste on widths 40/20 cancels
             // the im2col traffic it saves - so it was removed rather than kept behind a switch.
-            if (use_xp && kin_ig && a.groups == 1 && (od.w % 16) == 0) {
+            if (use_xp && kin_ig && a.groups == 1 && row_ok) {
                 koff_.resize((size_t)K);
                 for (int k = 0; k < K; k++) {
                     const int ci = k / (a.kh * a.kw);
@@ -756,14 +923,14 @@ private:
                     koff_[(size_t)k] = ci * xp_rows * xp_row + (r / a.kw) * xp_row + (r % a.kw);
                 }
                 par(od.h, [&](int oy) {
-                    const float* s = xp_.data() + (size_t)oy * xp_row;
+                    const T* s = xp_.data() + (size_t)oy * xp_row;
                     kin_ig(Wg, s, koff_.data(), K, Yg + (size_t)oy * od.w, OCg, M, bg, od.w, a.act);
                 });
                 {
                     static const bool bytes_on = getenv("YOLO_BYTES") != nullptr;
                     if (bytes_on)
                         fprintf(stderr, "bytes-ig     %-24s K=%4d M=%5d rd=%7.2f\n", nd.name.c_str(), K, M,
-                                (double)K * M * 4 / 1048576.0);
+                                (double)K * M * (double)sizeof(T) / 1048576.0);
                 }
                 continue;
             }
@@ -771,7 +938,7 @@ private:
             // column-deinterleaved ([ic][row][phase][col]), so for a fixed output row ox maps
             // to consecutive elements of one phase: the tap kx lands in phase (kx & 1) at
             // column (kx >> 1), and output row oy advances by 2 virtual rows = 4*s2_nh.
-            if (!use_xp && use_s2 && kin_ig && a.groups == 1 && (od.w % 16) == 0) {
+            if (!use_xp && use_s2 && kin_ig && a.groups == 1 && row_ok) {
                 const long long chstride = (long long)s2_rows * 2 * s2_nh;
                 koff_.resize((size_t)K);
                 for (int k = 0; k < K; k++) {
@@ -790,7 +957,7 @@ private:
                 }
                 const long long rowstep = 4LL * s2_nh;
                 par(od.h, [&](int oy) {
-                    const float* s = xp_.data() + (size_t)oy * (size_t)rowstep;
+                    const T* s = xp_.data() + (size_t)oy * (size_t)rowstep;
                     kin_ig(Wg, s, koff_.data(), K, Yg + (size_t)oy * od.w, OCg, M, bg, od.w, a.act);
                 });
                 continue;
@@ -800,18 +967,18 @@ private:
                 const bool pointwise = (a.kh == 1 && a.kw == 1 && a.sh == 1 && a.sw == 1 && a.ph == 0 && a.pw == 0);
                 if (bytes_on && !pointwise)
                     fprintf(stderr, "bytes-im2col %-24s K=%4d M=%5d wr=%7.2f\n", nd.name.c_str(), K, M,
-                            (double)K * 64 * ((M + 63) / 64) * 4 / 1048576.0);
+                            (double)K * 64 * ((M + 63) / 64) * (double)sizeof(T) / 1048576.0);
             }
             auto build_tile = [&](int t) {
                 const int m0 = t * 64;
                 const int mn = std::min(64, M - m0);
-                float* At = A + (size_t)t * (size_t)K * 64;
+                T* At = A + (size_t)t * (size_t)K * 64;
                 if (a.kh == 1 && a.kw == 1 && a.sh == 1 && a.sw == 1 && a.ph == 0 && a.pw == 0) {
                     // 1x1 stride-1: the input rows already are the k rows of A
                     int oy = m0 / od.w, ox = m0 % od.w;
                     for (int ci = 0; ci < ICg; ci++) {
-                        const float* src = X + ((size_t)(g * ICg + ci) * in.h) * in.w;
-                        std::memcpy(At + (size_t)ci * 64, src + (size_t)oy * in.w + ox, sizeof(float) * (size_t)mn);
+                        const T* src = X + ((size_t)(g * ICg + ci) * in.h) * in.w;
+                        std::memcpy(At + (size_t)ci * 64, src + (size_t)oy * in.w + ox, sizeof(T) * (size_t)mn);
                     }
                     return;
                 }
@@ -839,11 +1006,11 @@ private:
                         const int d = kx - a.pw;
                         const int ph_off = (d & 1) ? s2_nh : 0;
                         const int dx = (d >> 1) + 1;
-                        float* dst = At + (size_t)k * 64;
+                        T* dst = At + (size_t)k * 64;
                         for (int s = 0; s < ns; s++) {
-                            const float* base =
+                            const T* base =
                                 xp_.data() + ((size_t)(g * ICg + ci) * s2_rows + 2 * so[s] + ky) * 2 * s2_nh;
-                            std::memcpy(dst + sj[s], base + ph_off + sx[s] + dx, sizeof(float) * (size_t)sl[s]);
+                            std::memcpy(dst + sj[s], base + ph_off + sx[s] + dx, sizeof(T) * (size_t)sl[s]);
                         }
                     }
                     return;
@@ -869,11 +1036,11 @@ private:
                         const int ci = k / (a.kh * a.kw);
                         const int r = k % (a.kh * a.kw);
                         const int ky = r / a.kw, kx = r % a.kw;
-                        const float* base = xp_.data() + (size_t)(g * ICg + ci) * xp_rows * xp_row;
-                        float* dst = At + (size_t)k * 64;
+                        const T* base = xp_.data() + (size_t)(g * ICg + ci) * xp_rows * xp_row;
+                        T* dst = At + (size_t)k * 64;
                         for (int s = 0; s < ns; s++)
                             std::memcpy(dst + sj[s], base + (size_t)(so[s] + ky) * xp_row + sx[s] + kx,
-                                        sizeof(float) * (size_t)sl[s]);
+                                        sizeof(T) * (size_t)sl[s]);
                     }
                     return;
                 }
@@ -881,20 +1048,26 @@ private:
                     const int ci = k / (a.kh * a.kw);
                     const int r = k % (a.kh * a.kw);
                     const int ky = r / a.kw, kx = r % a.kw;
-                    const float* src = X + ((size_t)(g * ICg + ci) * in.h) * in.w;
-                    float* dst = At + (size_t)k * 64;
+                    const T* src = X + ((size_t)(g * ICg + ci) * in.h) * in.w;
+                    T* dst = At + (size_t)k * 64;
                     int oy = m0 / od.w, ox = m0 % od.w;
                     for (int j = 0; j < mn; j++) {
                         const int iy = oy * a.sh - a.ph + ky * a.dh;
                         const int ix = ox * a.sw - a.pw + kx * a.dw;
-                        dst[j] = (iy >= 0 && iy < in.h && ix >= 0 && ix < in.w) ? src[(size_t)iy * in.w + ix] : 0.f;
+                        dst[j] = (iy >= 0 && iy < in.h && ix >= 0 && ix < in.w) ? src[(size_t)iy * in.w + ix] : T{};
                         if (++ox == od.w) { ox = 0; ++oy; }
                     }
                 }
             };
             static const bool split_small = [] {
                 const char* v = getenv("YOLO_CONV_SPLIT");
-                return v && *v && *v != '0';
+                if (v && *v) return *v != '0';
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64__)
+                // Small tile counts (P5 / detection heads) leave cores idle on big.LITTLE clusters.
+                return true;
+#else
+                return false;
+#endif
             }();
             if (!split_small || ntiles >= pool_->size() * 2 || ob_blocks == 1) {
                 // One pass over the tiles: build a 64-wide A tile and consume it immediately, so the
@@ -905,7 +1078,7 @@ private:
                 // 1x1 stride-1: the input already has the [ic][H*W] layout the GEMM wants, so
                 // hand it the tensor directly (base offset m0, row stride H*W) and skip im2col.
                 const bool direct_a = (a.kh == 1 && a.kw == 1 && a.sh == 1 && a.sw == 1 && a.ph == 0 && a.pw == 0);
-                const float* xbase = X + (size_t)(g * ICg) * in.h * in.w;
+                const T* xbase = X + (size_t)(g * ICg) * in.h * in.w;
                 const int astride = in.h * in.w;
                 par(nch, [&](int ci_chunk) {
                     for (int t = ci_chunk; t < ntiles; t += nch) {
@@ -938,76 +1111,152 @@ private:
 
     void do_act(Model& m, const Node& nd, int kind) {
         (void)m;
-        const float* x = act(nd.in[0]);
-        float* y = act(nd.out[0]);
+        const T* x = act(nd.in[0]);
+        T* y = act(nd.out[0]);
         const int64_t total = n(nd.out[0]);
         const int chunks = (int)std::min<int64_t>(pool_->size(), std::max<int64_t>(1, total / 16384));
         const int64_t per = (total + chunks - 1) / chunks;
+#if YOLO_CPU_NEON
+        if constexpr (std::is_same_v<T, uint16_t>) {
+            par(chunks, [&](int c) {
+                const int64_t b = c * per, e = std::min<int64_t>(total, b + per);
+                int64_t i = b;
+                for (; i + 4 <= e; i += 4) {
+                    const float32x4_t v = neon_ld_h4(x + i);
+                    neon_st_h4(y + i, kind == 0 ? neon_silu128(v) : neon_sigmoid128(v));
+                }
+                for (; i < e; i++) {
+                    const float v = E::read(x[i]);
+                    y[i] = E::write(kind == 0 ? v / (1.f + std::exp(-v)) : 1.f / (1.f + std::exp(-v)));
+                }
+            });
+            return;
+        }
+#endif
         par(chunks, [&](int c) {
             const int64_t b = c * per, e = std::min<int64_t>(total, b + per);
-            for (int64_t i = b; i < e; i++)
-                y[i] = kind == 0 ? x[i] / (1.f + std::exp(-x[i])) : 1.f / (1.f + std::exp(-x[i]));
+            for (int64_t i = b; i < e; i++) {
+                const float v = E::read(x[i]);
+                y[i] = E::write(kind == 0 ? v / (1.f + std::exp(-v)) : 1.f / (1.f + std::exp(-v)));
+            }
         });
     }
 
     void do_add(Model& m, const Node& nd) {
         (void)m;
-        float* y = act(nd.out[0]);
-        const float* a = act(nd.in[0]);
-        const float* b = act(nd.in[1]);
+        T* y = act(nd.out[0]);
+        const T* a = act(nd.in[0]);
+        const T* b = act(nd.in[1]);
         const int64_t total = n(nd.out[0]);
         const int chunks = (int)std::min<int64_t>(pool_->size(), std::max<int64_t>(1, total / 16384));
         const int64_t per = (total + chunks - 1) / chunks;
+#if YOLO_CPU_NEON
+        if constexpr (std::is_same_v<T, uint16_t>) {
+            par(chunks, [&](int c) {
+                const int64_t b0 = c * per, e = std::min<int64_t>(total, b0 + per);
+                int64_t i = b0;
+                for (; i + 8 <= e; i += 8)
+                    neon_st_h8(y + i, vaddq_f16(neon_ld_h8(a + i), neon_ld_h8(b + i)));
+                for (; i < e; i++) y[i] = E::write(E::read(a[i]) + E::read(b[i]));
+            });
+            return;
+        }
+#endif
         par(chunks, [&](int c) {
             const int64_t b0 = c * per, e = std::min<int64_t>(total, b0 + per);
-            for (int64_t i = b0; i < e; i++) y[i] = a[i] + b[i];
+            for (int64_t i = b0; i < e; i++) y[i] = E::write(E::read(a[i]) + E::read(b[i]));
         });
     }
 
     void do_mul(Model& m, const Node& nd) {
         (void)m;
-        float* y = act(nd.out[0]);
+        T* y = act(nd.out[0]);
         const int64_t total = n(nd.out[0]);
         const int chunks = copy_chunks(total);
         if (nd.in.size() == 2) {
-            const float* a = act(nd.in[0]);
-            const float* b = act(nd.in[1]);
+            const T* a = act(nd.in[0]);
+            const T* b = act(nd.in[1]);
+#if YOLO_CPU_NEON
+            if constexpr (std::is_same_v<T, uint16_t>) {
+                par(chunks, [&](int c) {
+                    const int64_t b0 = total * c / chunks, e = total * (c + 1) / chunks;
+                    int64_t i = b0;
+                    for (; i + 8 <= e; i += 8)
+                        neon_st_h8(y + i, vmulq_f16(neon_ld_h8(a + i), neon_ld_h8(b + i)));
+                    for (; i < e; i++) y[i] = E::write(E::read(a[i]) * E::read(b[i]));
+                });
+                return;
+            }
+#endif
             par(chunks, [&](int c) {
                 const int64_t b0 = total * c / chunks, e = total * (c + 1) / chunks;
-                for (int64_t i = b0; i < e; i++) y[i] = a[i] * b[i];
+                for (int64_t i = b0; i < e; i++) y[i] = E::write(E::read(a[i]) * E::read(b[i]));
             });
         } else {
-            const float* a = act(nd.in[0]);
+            const T* a = act(nd.in[0]);
             const float s = nd.scale;
+#if YOLO_CPU_NEON
+            if constexpr (std::is_same_v<T, uint16_t>) {
+                const float32x4_t vs = vdupq_n_f32(s);
+                par(chunks, [&](int c) {
+                    const int64_t b0 = total * c / chunks, e = total * (c + 1) / chunks;
+                    int64_t i = b0;
+                    for (; i + 4 <= e; i += 4) neon_st_h4(y + i, vmulq_f32(neon_ld_h4(a + i), vs));
+                    for (; i < e; i++) y[i] = E::write(E::read(a[i]) * s);
+                });
+                return;
+            }
+#endif
             par(chunks, [&](int c) {
                 const int64_t b0 = total * c / chunks, e = total * (c + 1) / chunks;
-                for (int64_t i = b0; i < e; i++) y[i] = a[i] * s;
+                for (int64_t i = b0; i < e; i++) y[i] = E::write(E::read(a[i]) * s);
             });
         }
     }
 
     void do_binary(Model& m, const Node& nd, int kind) {
         (void)m;
-        float* y = act(nd.out[0]);
-        const float* a = act(nd.in[0]);
-        const float* b = act(nd.in[1]);
+        T* y = act(nd.out[0]);
+        const T* a = act(nd.in[0]);
+        const T* b = act(nd.in[1]);
         const int64_t total = n(nd.out[0]);
         const int chunks = copy_chunks(total);
+#if YOLO_CPU_NEON
+        if constexpr (std::is_same_v<T, uint16_t>) {
+            par(chunks, [&](int c) {
+                const int64_t b0 = total * c / chunks, e = total * (c + 1) / chunks;
+                int64_t i = b0;
+                if (kind == 0) {
+                    for (; i + 8 <= e; i += 8)
+                        neon_st_h8(y + i, vsubq_f16(neon_ld_h8(a + i), neon_ld_h8(b + i)));
+                    for (; i < e; i++) y[i] = E::write(E::read(a[i]) - E::read(b[i]));
+                } else {
+                    for (; i + 4 <= e; i += 4)
+                        neon_st_h4(y + i, vdivq_f32(neon_ld_h4(a + i), neon_ld_h4(b + i)));
+                    for (; i < e; i++) y[i] = E::write(E::read(a[i]) / E::read(b[i]));
+                }
+            });
+            return;
+        }
+#endif
         par(chunks, [&](int c) {
             const int64_t b0 = total * c / chunks, e = total * (c + 1) / chunks;
-            for (int64_t i = b0; i < e; i++) y[i] = kind == 0 ? a[i] - b[i] : a[i] / b[i];
+            for (int64_t i = b0; i < e; i++) {
+                const float av = E::read(a[i]), bv = E::read(b[i]);
+                y[i] = E::write(kind == 0 ? av - bv : av / bv);
+            }
         });
     }
 
     void do_copy(Model& m, const Node& nd) {
         (void)m;
-        std::memcpy(act(nd.out[0]), act(nd.in[0]), sizeof(float) * (size_t)n(nd.out[0]));
+        std::memcpy(act(nd.out[0]), act(nd.in[0]), sizeof(T) * (size_t)n(nd.out[0]));
     }
 
     // how many pieces a flat element range should be cut into: one per thread, but never so
     // small that the per-piece memcpy call dominates
     int copy_chunks(int64_t elems) const {
-        const int64_t per = 64 * 1024;  // 256 KB of floats
+        const int64_t per = 64 * 1024;  // 64K elements
         const int64_t hard = std::max<int64_t>(1, (elems + per - 1) / per);
         return (int)std::min<int64_t>(pool_->size(), hard);
     }
@@ -1019,8 +1268,8 @@ private:
     void do_copy_runs(Model& m, const std::vector<CopyRun>& runs) {
         if (runs.empty()) return;
         struct View {
-            const float* src;
-            float* dst;
+            const T* src;
+            T* dst;
             int64_t sbase, dbase, sstride, dstride, count, outer;
         };
         std::vector<View> views;
@@ -1038,7 +1287,7 @@ private:
             for (const View& v : views)
                 for (int64_t q = 0; q < v.outer; q++)
                     std::memcpy(v.dst + v.dbase + q * v.dstride, v.src + v.sbase + q * v.sstride,
-                                sizeof(float) * (size_t)v.count);
+                                sizeof(T) * (size_t)v.count);
             return;
         }
         par(chunks, [&](int ci) {
@@ -1053,7 +1302,7 @@ private:
                     const int64_t q = e / v.count, i = e % v.count;
                     const int64_t nn = std::min(hi - e, v.count - i);
                     std::memcpy(v.dst + v.dbase + q * v.dstride + i, v.src + v.sbase + q * v.sstride + i,
-                                sizeof(float) * (size_t)nn);
+                                sizeof(T) * (size_t)nn);
                     e += nn;
                 }
                 acc += vt;
@@ -1068,8 +1317,8 @@ private:
     void do_upsample(Model& m, const Node& nd) {
         const TensorDesc in = m.D(nd.in[0]);
         const TensorDesc od = m.D(nd.out[0]);
-        const float* x = act(nd.in[0]);
-        float* y = act(nd.out[0]);
+        const T* x = act(nd.in[0]);
+        T* y = act(nd.out[0]);
         const int scale = (int)nd.scale;
         const int IH = in.h, IW = in.w, OH = od.h, OW = od.w;
         const int chunks = std::max(1, std::min(pool_->size(), in.c * IH));
@@ -1079,11 +1328,11 @@ private:
             const int r0 = q * per, r1 = std::min(total, r0 + per);
             for (int r = r0; r < r1; r++) {
                 const int c = r / IH, iy = r % IH;
-                const float* src = x + ((size_t)c * IH + iy) * IW;
+                const T* src = x + ((size_t)c * IH + iy) * IW;
                 // nearest: the same source row feeds `scale` output rows, so build it once and memcpy
                 for (int ky = 0; ky < scale; ky++) {
                     const int oy = iy * scale + ky;
-                    float* dst = y + ((size_t)c * OH + oy) * OW;
+                    T* dst = y + ((size_t)c * OH + oy) * OW;
                     for (int ox = 0; ox < OW; ox++) dst[ox] = src[ox / scale];
                 }
             }
@@ -1092,8 +1341,8 @@ private:
     void do_maxpool(Model& m, const Node& nd) {
         const TensorDesc in = m.D(nd.in[0]);
         const TensorDesc od = m.D(nd.out[0]);
-        const float* x = act(nd.in[0]);
-        float* y = act(nd.out[0]);
+        const T* x = act(nd.in[0]);
+        T* y = act(nd.out[0]);
         const int k = nd.k, s = nd.s, p = nd.p;
         const int IH = in.h, IW = in.w, OH = od.h, OW = od.w;
         const int C = in.c;
@@ -1104,24 +1353,59 @@ private:
             const int r0 = q * per, r1 = std::min(C * OH, r0 + per);
             for (int r = r0; r < r1; r++) {
                 const int c = r / OH, oy = r % OH;
-                const float* xs = x + (size_t)c * IH * IW;
-                float* ys = y + (size_t)c * OH * OW + (size_t)oy * OW;
+                const T* xs = x + (size_t)c * IH * IW;
+                T* ys = y + (size_t)c * OH * OW + (size_t)oy * OW;
                 const int iy0 = oy * s - p;
-                for (int ox = 0; ox < OW; ox++) {
+                auto scalar_one = [&](int ox) {
                     const int ix0 = ox * s - p;
                     float mx = -INFINITY;
                     for (int ky = 0; ky < k; ky++) {
                         int iy = iy0 + ky;
                         iy = iy < 0 ? 0 : (iy >= IH ? IH - 1 : iy);
-                        const float* row = xs + (size_t)iy * IW;
+                        const T* row = xs + (size_t)iy * IW;
                         for (int kx = 0; kx < k; kx++) {
                             int ix = ix0 + kx;
                             ix = ix < 0 ? 0 : (ix >= IW ? IW - 1 : ix);
-                            mx = std::max(mx, row[ix]);
+                            mx = std::max(mx, E::read(row[ix]));
                         }
                     }
-                    ys[ox] = mx;
+                    ys[ox] = E::write(mx);
+                };
+#if YOLO_CPU_NEON
+                if constexpr (std::is_same_v<T, uint16_t>) {
+                    if (s == 1) {
+                        int ox = 0;
+                        const int left_end = std::min(OW, p);
+                        for (; ox < left_end; ox++) scalar_one(ox);
+                        // 8 outputs share the same k x k window shape; only interior columns whose
+                        // full window and 8-wide load stay inside the row are vectorised.
+                        const int last_start = std::min(OW - 8, IW - 7 - k + p);
+                        for (; ox <= last_start; ox += 8) {
+                            float16x8_t vmx;
+                            bool first = true;
+                            const int ix_base = ox - p;
+                            for (int ky = 0; ky < k; ky++) {
+                                int iy = iy0 + ky;
+                                iy = iy < 0 ? 0 : (iy >= IH ? IH - 1 : iy);
+                                const uint16_t* row = xs + (size_t)iy * IW;
+                                for (int kx = 0; kx < k; kx++) {
+                                    const float16x8_t v = neon_ld_h8(row + ix_base + kx);
+                                    if (first) {
+                                        vmx = v;
+                                        first = false;
+                                    } else {
+                                        vmx = vmaxq_f16(vmx, v);
+                                    }
+                                }
+                            }
+                            neon_st_h8(ys + ox, vmx);
+                        }
+                        for (; ox < OW; ox++) scalar_one(ox);
+                        continue;
+                    }
                 }
+#endif
+                for (int ox = 0; ox < OW; ox++) scalar_one(ox);
             }
         });
     }
@@ -1129,8 +1413,8 @@ private:
         const TensorDesc in = m.D(nd.in[0]);
         const TensorDesc od = m.D(nd.out[0]);
         const int perm[4] = {nd.sizes[0], nd.sizes[1], nd.sizes[2], nd.sizes[3]};
-        const float* x = act(nd.in[0]);
-        float* y = act(nd.out[0]);
+        const T* x = act(nd.in[0]);
+        T* y = act(nd.out[0]);
 
         // fast path: swap the last two dims (what attention does) via 16x16 tiled transpose
         if (perm[0] == 0 && perm[1] == 1 && perm[2] == 3 && perm[3] == 2) {
@@ -1144,17 +1428,17 @@ private:
                     const int p = t / hb;
                     const int h0 = (t % hb) * 16;
                     const int hn = std::min(16, H - h0);
-                    const float* src = x + (size_t)p * H * W;
-                    float* dst = y + (size_t)p * H * W;
+                    const T* src = x + (size_t)p * H * W;
+                    T* dst = y + (size_t)p * H * W;
                     for (int w0 = 0; w0 < W; w0 += 16) {
                         const int wn = std::min(16, W - w0);
-                        float tile[16][16];
+                        T tile[16][16];
                         for (int h = 0; h < hn; h++) {
-                            const float* row = src + (size_t)(h0 + h) * W + w0;
+                            const T* row = src + (size_t)(h0 + h) * W + w0;
                             for (int w = 0; w < wn; w++) tile[h][w] = row[w];
                         }
                         for (int w = 0; w < wn; w++) {
-                            float* col = dst + (size_t)(w0 + w) * H + h0;
+                            T* col = dst + (size_t)(w0 + w) * H + h0;
                             for (int h = 0; h < hn; h++) col[h] = tile[h][w];
                         }
                     }
@@ -1168,14 +1452,14 @@ private:
         int64_t instride[4] = {1, 1, 1, 1};
         for (int d = 2; d >= 0; d--) instride[d] = instride[d + 1] * dims[d + 1];
         const int64_t total = od.elems();
-        transpose_generic_fallback(x, y, dims, odim, instride, perm, total);
+        transpose_generic_fallback<T>(x, y, dims, odim, instride, perm, total);
     }
     void do_matmul(Model& m, const Node& nd) {
         const TensorDesc da = m.D(nd.in[0]);
         const TensorDesc db = m.D(nd.in[1]);
-        const float* A = act(nd.in[0]);
-        const float* B = act(nd.in[1]);
-        float* C = act(nd.out[0]);
+        const T* A = act(nd.in[0]);
+        const T* B = act(nd.in[1]);
+        T* C = act(nd.out[0]);
         const int batch = da.n * da.c;
         const int M = da.h, K = da.w, N = db.w;
         const int64_t sa = (int64_t)M * K, sb = (int64_t)K * N, sc = (int64_t)M * N;
@@ -1183,6 +1467,24 @@ private:
         const int tiles_per_batch = (M + 3) / 4;
         const int total_tiles = batch * tiles_per_batch;
         const int nchunk = std::min(total_tiles, pool_->size());
+        if (kernels_->matmul_block) {
+            // Each worker owns one scratch slice (nr*K floats) reused for its row blocks.
+            const size_t need = (size_t)nchunk * 4u * (size_t)K;
+            if (mm_scratch_.size() < need) mm_scratch_.resize(need);
+            par(nchunk, [&](int c) {
+                const int per = (total_tiles + nchunk - 1) / nchunk;
+                const int t0 = c * per, t1 = std::min(total_tiles, t0 + per);
+                float* scratch = mm_scratch_.data() + (size_t)c * 4u * (size_t)K;
+                for (int t = t0; t < t1; t++) {
+                    const int b = t / tiles_per_batch;
+                    const int i0 = (t % tiles_per_batch) * 4;
+                    const int nr = std::min(4, M - i0);
+                    kernels_->matmul_block(A + (int64_t)b * sa, B + (int64_t)b * sb, C + (int64_t)b * sc, K, N, i0,
+                                           nr, scratch);
+                }
+            });
+            return;
+        }
         par(nchunk, [&](int c) {
             const int per = (total_tiles + nchunk - 1) / nchunk;
             const int t0 = c * per, t1 = std::min(total_tiles, t0 + per);
@@ -1190,23 +1492,23 @@ private:
                 const int b = t / tiles_per_batch;
                 const int i0 = (t % tiles_per_batch) * 4;
                 const int nr = std::min(4, M - i0);
-                const float* Ab = A + (int64_t)b * sa;
-                const float* Bb = B + (int64_t)b * sb;
-                float* Cb = C + (int64_t)b * sc;
+                const T* Ab = A + (int64_t)b * sa;
+                const T* Bb = B + (int64_t)b * sb;
+                T* Cb = C + (int64_t)b * sc;
                 for (int j0 = 0; j0 < N; j0 += 16) {
                     const int jn = std::min(16, N - j0);
                     float acc[4][16] = {};
                     for (int k = 0; k < K; k++) {
-                        const float* __restrict brow = Bb + (int64_t)k * N + j0;
+                        const T* __restrict brow = Bb + (int64_t)k * N + j0;
                         for (int x = 0; x < nr; x++) {
-                            const float a = Ab[(int64_t)(i0 + x) * K + k];
+                            const float a = E::read(Ab[(int64_t)(i0 + x) * K + k]);
                             float* __restrict ax = acc[x];
-                            for (int j = 0; j < jn; j++) ax[j] += a * brow[j];
+                            for (int j = 0; j < jn; j++) ax[j] += a * E::read(brow[j]);
                         }
                     }
                     for (int x = 0; x < nr; x++) {
-                        float* __restrict crow = Cb + (int64_t)(i0 + x) * N + j0;
-                        for (int j = 0; j < jn; j++) crow[j] = acc[x][j];
+                        T* __restrict crow = Cb + (int64_t)(i0 + x) * N + j0;
+                        for (int j = 0; j < jn; j++) crow[j] = E::write(acc[x][j]);
                     }
                 }
             }
@@ -1214,43 +1516,98 @@ private:
     }
     void do_softmax(Model& m, const Node& nd) {
         const TensorDesc d = m.D(nd.out[0]);
-        float* y = act(nd.out[0]);
-        std::memcpy(y, act(nd.in[0]), sizeof(float) * (size_t)d.elems());
+        T* y = act(nd.out[0]);
+        std::memcpy(y, act(nd.in[0]), sizeof(T) * (size_t)d.elems());
         const int64_t outer = (int64_t)d.n * d.c * d.h;
         const int W = d.w;
+#if YOLO_CPU_NEON
+        if constexpr (std::is_same_v<T, uint16_t>) {
+            const int chunks = std::max(1, std::min(pool_->size(), (int)outer));
+            const size_t need = (size_t)chunks * (size_t)W;
+            if (mm_scratch_.size() < need) mm_scratch_.resize(need);
+            par(chunks, [&](int c) {
+                const int64_t r0 = outer * c / chunks, r1 = outer * (c + 1) / chunks;
+                float* buf = mm_scratch_.data() + (size_t)c * (size_t)W;
+                for (int64_t r = r0; r < r1; r++) {
+                    T* p = y + r * W;
+                    int j = 0;
+                    for (; j + 4 <= W; j += 4) vst1q_f32(buf + j, neon_ld_h4(p + j));
+                    for (; j < W; j++) buf[j] = fp16_to_fp32(p[j]);
+                    float32x4_t vmx = vdupq_n_f32(-INFINITY);
+                    j = 0;
+                    for (; j + 4 <= W; j += 4) vmx = vmaxq_f32(vmx, vld1q_f32(buf + j));
+                    float mx = vmaxvq_f32(vmx);
+                    for (; j < W; j++) mx = std::max(mx, buf[j]);
+                    float32x4_t vsum = vdupq_n_f32(0.f);
+                    const float32x4_t vmxv = vdupq_n_f32(mx);
+                    j = 0;
+                    for (; j + 4 <= W; j += 4) {
+                        const float32x4_t e = neon_exp128(vsubq_f32(vld1q_f32(buf + j), vmxv));
+                        vst1q_f32(buf + j, e);
+                        vsum = vaddq_f32(vsum, e);
+                    }
+                    float sum = vaddvq_f32(vsum);
+                    for (; j < W; j++) {
+                        buf[j] = std::exp(buf[j] - mx);
+                        sum += buf[j];
+                    }
+                    const float inv = 1.f / sum;
+                    const float32x4_t vinv = vdupq_n_f32(inv);
+                    j = 0;
+                    for (; j + 4 <= W; j += 4) neon_st_h4(p + j, vmulq_f32(vld1q_f32(buf + j), vinv));
+                    for (; j < W; j++) p[j] = fp32_to_fp16(buf[j] * inv);
+                }
+            });
+            return;
+        }
+#endif
+        std::vector<float> rowbuf((size_t)W);
         for (int64_t i = 0; i < outer; i++) {
-            float* p = y + i * W;
+            T* p = y + i * W;
             float mx = -INFINITY;
-            for (int j = 0; j < W; j++) mx = std::max(mx, p[j]);
+            for (int j = 0; j < W; j++) {
+                rowbuf[(size_t)j] = E::read(p[j]);
+                mx = std::max(mx, rowbuf[(size_t)j]);
+            }
             float sum = 0;
             for (int j = 0; j < W; j++) {
-                p[j] = std::exp(p[j] - mx);
-                sum += p[j];
+                rowbuf[(size_t)j] = std::exp(rowbuf[(size_t)j] - mx);
+                sum += rowbuf[(size_t)j];
             }
             const float inv = 1.f / sum;
-            for (int j = 0; j < W; j++) p[j] *= inv;
+            for (int j = 0; j < W; j++) p[j] = E::write(rowbuf[(size_t)j] * inv);
         }
     }
 
     Model* model_ = nullptr;
     // kernels_ must precede pool_ so an unsupported CPU target throws before workers start.
-    const CpuKernels* kernels_ = nullptr;
+    const CpuKernelsT<T>* kernels_ = nullptr;
     std::unique_ptr<Pool> pool_;
     std::string name_ = "cpu";
-    std::vector<std::vector<float>> act_;  // per-tensor activations, owned by this backend
-    std::vector<float> col_;
-    std::vector<float> xp_;   // padded input rows (im2col without bounds checks)
+    std::vector<std::vector<T>> act_;  // per-tensor activations, owned by this backend
+    std::vector<std::vector<T>> w_;    // fp16 weight/bias copies (empty for the fp32 backend)
+    std::vector<std::vector<T>> wp_;   // packed fp16 conv weights for w_packed kernels
+    std::vector<T> col_;
+    std::vector<T> xp_;       // padded input rows (im2col without bounds checks)
     std::vector<int> koff_;   // implicit-GEMM offset table (per layer)
+    std::vector<float> mm_scratch_;  // MatMul block scratch (nr*K floats per worker)
 
     bool xp_valid = false;
     bool wino_on_ = false;
-    std::map<int, std::vector<float>> wu_;  // weight tensor id -> transformed U (16 planes)
-    std::vector<float> wv_, wm_, wzero_;    // Winograd scratch: V tiles, M planes, zero bias
+    std::map<int, std::vector<T>> wu_;  // weight tensor id -> transformed U (16 planes)
+    std::vector<T> wv_, wm_, wzero_;    // Winograd scratch: V tiles, M planes, zero bias
     std::vector<Timing> timings_;
 };
 
-std::unique_ptr<Backend> make_cpu_backend(int threads, int cpu_target) {
-    return std::make_unique<CpuBackend>(threads, cpu_target);
+std::unique_ptr<Backend> make_cpu_backend(int threads, int cpu_target, bool fp16) {
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64__)
+    if (fp16) return std::make_unique<CpuBackendT<uint16_t>>(threads, cpu_target);
+#else
+    if (fp16)
+        fprintf(stderr, "note: cpu backend has no fp16 storage on this architecture; running fp32 "
+                        "(--fp16 is for AArch64 CPU, oneDNN, HIP and Vulkan)\n");
+#endif
+    return std::make_unique<CpuBackendT<float>>(threads, cpu_target);
 }
 
 const char* op_name(Op op) {

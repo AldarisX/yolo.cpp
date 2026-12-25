@@ -13,6 +13,37 @@ else()
   add_compile_options(-O3 -Wall -Wextra -Wno-unused-parameter)
 endif()
 
+# -------------------------------------------------------------------- architecture
+#
+# The CPU backend ships one kernel set per architecture: x86 (SSE4.2 / AVX2 / AVX-512,
+# runtime dispatched) and AArch64 (NEON + FEAT_FP16, minimum target Cortex-A55). The AArch64
+# objects may contain FP16 arithmetic instructions; the default build never uses -march=native.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86)$")
+  set(YOLO_ARCH_X86 ON)
+  set(YOLO_ARCH_ARM64 OFF)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+  set(YOLO_ARCH_X86 OFF)
+  set(YOLO_ARCH_ARM64 ON)
+else()
+  message(FATAL_ERROR "yolo.cpp: unsupported CPU architecture '${CMAKE_SYSTEM_PROCESSOR}' "
+                      "(supported: x86_64, aarch64)")
+endif()
+if(YOLO_ARCH_ARM64)
+  # Minimum AArch64 target is Cortex-A55: Armv8.2-A with FEAT_FP16 vector arithmetic. The
+  # instruction-set floor stays at armv8.2-a+fp16 (no dotprod/RDM requirement yet) while the
+  # scheduler is tuned for A55. Toolchains that reject the flags (e.g. MSVC) still build; the
+  # fp16-accumulate kernels fall back to the fp32-accumulate ones in that case.
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag("-march=armv8.2-a+fp16" YOLO_ARM_FP16_FLAG_OK)
+  if(YOLO_ARM_FP16_FLAG_OK)
+    add_compile_options(-march=armv8.2-a+fp16)
+  endif()
+  check_cxx_compiler_flag("-mtune=cortex-a55" YOLO_ARM_TUNE_A55_OK)
+  if(YOLO_ARM_TUNE_A55_OK)
+    add_compile_options(-mtune=cortex-a55)
+  endif()
+endif()
+
 # ---------------------------------------------------------------------- backends
 #
 # One knob picks what goes into the binary, the way llama.cpp does it:
@@ -25,14 +56,15 @@ endif()
 # The CPU backend is always built: it is the reference `--compare` runs against and the
 # fallback for every device that is not there at runtime. ";" also works as a separator but
 # needs quoting in PowerShell, so "," and "+" are accepted as well.
-set(YOLO_BACKENDS "cpu" CACHE STRING "Backends to compile: a subset of cpu;onednn;vulkan;hip (cpu is always included)")
-set_property(CACHE YOLO_BACKENDS PROPERTY STRINGS cpu onednn vulkan hip)
+set(YOLO_BACKENDS "cpu" CACHE STRING "Backends to compile: a subset of cpu;onednn;vulkan;hip;rknpu (cpu is always included)")
+set_property(CACHE YOLO_BACKENDS PROPERTY STRINGS cpu onednn vulkan hip rknpu)
 
 # The per-backend switches that used to be the only way in; they still work and are folded
 # into YOLO_BACKENDS so old configure lines (and old CMakeCaches) keep behaving.
 option(YOLO_VULKAN "Build the Vulkan backend (same as YOLO_BACKENDS+=vulkan)" OFF)
 option(YOLO_HIP "Build the HIP (ROCm) backend (same as YOLO_BACKENDS+=hip)" OFF)
 option(YOLO_ONEDNN "Build the oneDNN CPU backend (same as YOLO_BACKENDS+=onednn)" OFF)
+option(YOLO_RKNPU "Build the RKNPU backend from AXRKNPU (same as YOLO_BACKENDS+=rknpu)" OFF)
 
 set(_yolo_be "${YOLO_BACKENDS}")
 string(REPLACE "," ";" _yolo_be "${_yolo_be}")
@@ -47,11 +79,15 @@ endif()
 if(YOLO_ONEDNN)
   list(APPEND _yolo_be onednn)
 endif()
+if(YOLO_RKNPU)
+  list(APPEND _yolo_be rknpu)
+endif()
 
 set(YOLO_HAS_CPU ON)
 set(YOLO_HAS_ONEDNN OFF)
 set(YOLO_HAS_VULKAN OFF)
 set(YOLO_HAS_HIP OFF)
+set(YOLO_HAS_RKNPU OFF)
 foreach(_be IN LISTS _yolo_be)
   string(TOLOWER "${_be}" _be)
   if(_be STREQUAL "" OR _be STREQUAL "cpu")
@@ -62,9 +98,11 @@ foreach(_be IN LISTS _yolo_be)
     set(YOLO_HAS_VULKAN ON)
   elseif(_be STREQUAL "hip" OR _be STREQUAL "rocm" OR _be STREQUAL "gpu")
     set(YOLO_HAS_HIP ON)
+  elseif(_be STREQUAL "rknpu" OR _be STREQUAL "rknn")
+    set(YOLO_HAS_RKNPU ON)
   else()
     message(FATAL_ERROR "unknown backend '${_be}' in YOLO_BACKENDS "
-                        "(known: cpu, onednn, vulkan, hip)")
+                        "(known: cpu, onednn, vulkan, hip, rknpu)")
   endif()
 endforeach()
 
@@ -78,6 +116,9 @@ endif()
 if(YOLO_HAS_HIP)
   list(APPEND YOLO_BACKEND_LIST "hip")
 endif()
+if(YOLO_HAS_RKNPU)
+  list(APPEND YOLO_BACKEND_LIST "rknpu")
+endif()
 string(REPLACE ";" ", " YOLO_BACKEND_LIST_STR "${YOLO_BACKEND_LIST}")
 message(STATUS "yolo.cpp: building backends [${YOLO_BACKEND_LIST_STR}]")
 
@@ -86,12 +127,23 @@ set(YOLO_SOURCES
   src/build_model.cpp
   src/backend_cpu.cpp
   src/cpu_dispatch.cpp
-  src/cpu_kernels_sse42.cpp
-  src/cpu_kernels_avx2.cpp
-  src/cpu_kernels_avx512.cpp
   src/image.cpp
   src/post.cpp
 )
+set(YOLO_ARM_KERNEL_SOURCES "")
+if(YOLO_ARCH_X86)
+  list(APPEND YOLO_SOURCES
+    src/cpu_kernels_sse42.cpp
+    src/cpu_kernels_avx2.cpp
+    src/cpu_kernels_avx512.cpp
+  )
+elseif(YOLO_ARCH_ARM64)
+  list(APPEND YOLO_ARM_KERNEL_SOURCES
+    src/cpu_kernels_neon.cpp
+    src/cpu_kernels_neon_fp16.cpp
+  )
+  list(APPEND YOLO_SOURCES ${YOLO_ARM_KERNEL_SOURCES})
+endif()
 if(YOLO_HAS_ONEDNN)
   list(APPEND YOLO_SOURCES src/backend_onednn.cpp)
 endif()
@@ -849,13 +901,17 @@ if(YOLO_HAS_HIP)
       "-I${_yolo_rocm}/include/hipdnn/plugin_sdk")
 
   set(YOLO_HIP_OBJ "${_yolo_bin}/hip/$<CONFIG>/backend_hip.obj")
+  set(YOLO_HIP_SIMD_FLAGS "")
+  if(YOLO_ARCH_X86)
+    set(YOLO_HIP_SIMD_FLAGS "-mavx2;-mfma")
+  endif()
   # -fms-runtime-lib=dll: hipcc defaults to the static CRT, which the MSVC objects (/MD)
   # cannot be linked against (LNK2038 RuntimeLibrary mismatch).
   add_custom_command(
     OUTPUT "${YOLO_HIP_OBJ}"
     COMMAND "${YOLO_HIPCC}" -c -std=c++17 ${YOLO_HIP_ARCH_FLAGS} ${YOLO_HIP_PATH_FLAGS}
             ${YOLO_HIP_INCLUDES}
-            -DYOLO_HIP -mavx2 -mfma -fms-runtime-lib=dll
+            -DYOLO_HIP ${YOLO_HIP_SIMD_FLAGS} -fms-runtime-lib=dll
             -Wno-unused-parameter -Wno-unused-variable -Wno-unused-value
             -Wno-deprecated-declarations -Wno-ignored-attributes
             -Xclang -mllvm -Xclang -inline-threshold=1000
@@ -893,6 +949,31 @@ if(YOLO_HAS_HIP)
   else()
     set(YOLO_HIP_LIBS "-L${YOLO_ROCM_ROOT}/lib" -lamdhip64 -lhipblas -lMIOpen -lhipdnn_backend)
   endif()
+endif()
+
+# ---------------------------------------------------------------------- RKNPU
+# AXRKNPU is an independent FP16 operator library (../AXRKNPU by default) that talks to
+# /dev/dri directly and does not link the vendor runtime. The backend always computes in
+# FP16 because the RK356x NPU has no FP32 path.
+set(YOLO_RKNPU_DIR "" CACHE PATH "AXRKNPU source tree (defaults to ../AXRKNPU when present)")
+if(YOLO_HAS_RKNPU)
+  if(NOT YOLO_RKNPU_DIR)
+    set(_yolo_rknpu_default "${CMAKE_CURRENT_SOURCE_DIR}/../AXRKNPU")
+    if(EXISTS "${_yolo_rknpu_default}/CMakeLists.txt")
+      set(YOLO_RKNPU_DIR "${_yolo_rknpu_default}")
+    endif()
+  endif()
+  if(NOT YOLO_RKNPU_DIR OR NOT EXISTS "${YOLO_RKNPU_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR "rknpu backend requested but AXRKNPU was not found; "
+                        "pass -DYOLO_RKNPU_DIR=<AXRKNPU source tree>")
+  endif()
+  file(TO_CMAKE_PATH "${YOLO_RKNPU_DIR}" YOLO_RKNPU_DIR)
+  message(STATUS "yolo.cpp: AXRKNPU source at ${YOLO_RKNPU_DIR}")
+  set(RKNPU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(RKNPU_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+  add_subdirectory("${YOLO_RKNPU_DIR}" "${CMAKE_BINARY_DIR}/axrknpu" EXCLUDE_FROM_ALL)
+  set_target_properties(rknpu PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  set(YOLO_RKNPU_TARGET rknpu)
 endif()
 
 # --------------------------------------------------------- distributable output
@@ -994,37 +1075,51 @@ function(yolo_stage_runtime_dlls target)
   endif()
 endfunction()
 
-# ISA-specific translation units: the dispatch picks one of these at runtime
+# ISA-specific translation units: the dispatch picks one of these at runtime.
 # backend_cpu.cpp is deliberately compiled for the x86 baseline so selecting a lower SIMD
 # target never executes instructions emitted because the whole shared backend had AVX flags.
-if(MSVC)
-  set_source_files_properties(src/backend_cpu.cpp PROPERTIES COMPILE_OPTIONS "/arch:SSE2")
-  set_source_files_properties(src/cpu_kernels_sse42.cpp PROPERTIES COMPILE_OPTIONS "/arch:SSE4.2")
-  set_source_files_properties(src/cpu_kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-  set_source_files_properties(src/cpu_kernels_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-  if(YOLO_HAS_VULKAN)
-    set_source_files_properties(src/backend_vulkan.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-  endif()
-else()
-  set_source_files_properties(src/cpu_kernels_sse42.cpp PROPERTIES COMPILE_OPTIONS "-msse4.2")
-  set_source_files_properties(src/cpu_kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
-  set_source_files_properties(src/cpu_kernels_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mfma")
-  if(YOLO_HAS_VULKAN)
-    set_source_files_properties(src/backend_vulkan.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+# On AArch64 no extra flags are needed for the baseline NEON kernels.
+if(YOLO_ARCH_X86)
+  if(MSVC)
+    set_source_files_properties(src/backend_cpu.cpp PROPERTIES COMPILE_OPTIONS "/arch:SSE2")
+    set_source_files_properties(src/cpu_kernels_sse42.cpp PROPERTIES COMPILE_OPTIONS "/arch:SSE4.2")
+    set_source_files_properties(src/cpu_kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(src/cpu_kernels_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    if(YOLO_HAS_VULKAN)
+      set_source_files_properties(src/backend_vulkan.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    endif()
+  else()
+    set_source_files_properties(src/cpu_kernels_sse42.cpp PROPERTIES COMPILE_OPTIONS "-msse4.2")
+    set_source_files_properties(src/cpu_kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+    set_source_files_properties(src/cpu_kernels_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mfma")
+    if(YOLO_HAS_VULKAN)
+      set_source_files_properties(src/backend_vulkan.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+    endif()
   endif()
 endif()
 include(CTest)
-if(BUILD_TESTING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x86|i[3-6]86)$")
-  add_executable(test_cpu_kernels
-    tests/test_cpu_kernels.cpp
-    src/cpu_dispatch.cpp
-    src/cpu_kernels_sse42.cpp
-    src/cpu_kernels_avx2.cpp
-    src/cpu_kernels_avx512.cpp)
-  target_include_directories(test_cpu_kernels PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-  add_test(NAME test_cpu_kernels COMMAND test_cpu_kernels)
+if(BUILD_TESTING)
+  if(YOLO_ARCH_X86)
+    add_executable(test_cpu_kernels
+      tests/test_cpu_kernels.cpp
+      src/cpu_dispatch.cpp
+      src/cpu_kernels_sse42.cpp
+      src/cpu_kernels_avx2.cpp
+      src/cpu_kernels_avx512.cpp)
+  elseif(YOLO_ARCH_ARM64)
+    add_executable(test_cpu_kernels
+      tests/test_cpu_kernels_arm.cpp
+      src/cpu_dispatch.cpp
+      ${YOLO_ARM_KERNEL_SOURCES})
+  endif()
+  if(TARGET test_cpu_kernels)
+    target_include_directories(test_cpu_kernels PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME test_cpu_kernels COMMAND test_cpu_kernels)
+  endif()
 endif()
 add_library(yolo_core STATIC ${YOLO_SOURCES})
+# yolo_core is linked into the shared yolo_capi library as well, so it has to be PIC-capable.
+set_target_properties(yolo_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(yolo_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(YOLO_HAS_ONEDNN)
   find_package(OpenMP REQUIRED)
@@ -1043,6 +1138,13 @@ if(YOLO_HAS_HIP)
   target_include_directories(yolo_core PRIVATE "${YOLO_ROCM_ROOT}/include")
   target_compile_definitions(yolo_core PUBLIC YOLO_HIP)
   target_link_libraries(yolo_core PRIVATE ${YOLO_HIP_LIBS})
+endif()
+
+if(YOLO_HAS_RKNPU)
+  target_sources(yolo_core PRIVATE src/backend_rknpu.cpp)
+  target_include_directories(yolo_core PRIVATE "${YOLO_RKNPU_DIR}/include")
+  target_compile_definitions(yolo_core PUBLIC YOLO_RKNPU)
+  target_link_libraries(yolo_core PRIVATE ${YOLO_RKNPU_TARGET})
 endif()
 
 add_executable(yolo src/main.cpp)

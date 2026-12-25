@@ -5,6 +5,7 @@
 // backend; yolo_detect() takes a raw uint8 image buffer so the caller keeps using PIL/cv2 for
 // decoding (the engine itself only ever parses PPM, and Python already has better decoders).
 #include "graph.h"
+#include "cpu_kernels.h"
 #include "image.h"
 #include "post.h"
 
@@ -46,8 +47,29 @@ YOLO_API const char* yolo_last_error(void) { return g_error.c_str(); }
 
 YOLO_API const char* yolo_version(void) { return "yolo.cpp capi 1"; }
 
-// backend: "cpu", "onednn", "hip" or "vulkan"; threads <= 0 means hardware concurrency.
-// For backend="cpu", device selects the CPU target: -1=auto, 0=AVX-512, 1=AVX2, 2=SSE4.2.
+// One line per explicit CPU target of this binary, tab separated:
+//   index  name  isa
+// name is the display name (e.g. "CPU (AVX-512)") and isa the lowercase key accepted by the
+// CLI. Example (x86): "0\tCPU (AVX-512)\tavx512\n". Returns the number of bytes written
+// (excluding the terminator).
+YOLO_API int yolo_cpu_targets(char* buf, int buflen) {
+    std::string out;
+    for (int i = 0; i < cpu_target_count(); i++)
+        out += strfmt("%d\tCPU (%s)\t%s\n", i, cpu_target_name(i), cpu_target_isa(i));
+    if (buf && buflen > 0) {
+        const int n = std::min<int>((int)out.size(), buflen - 1);
+        std::memcpy(buf, out.data(), (size_t)n);
+        buf[n] = '\0';
+        return n;
+    }
+    return (int)out.size();
+}
+
+// backend: "cpu", "onednn", "hip", "vulkan" or "rknpu"; threads <= 0 means hardware concurrency.
+// rknpu always computes in FP16 (the RK356x NPU has no FP32 path); the fp16 flag is ignored there.
+// For backend="cpu", device selects the CPU target: -1=auto, otherwise an index from
+// yolo_cpu_targets() (x86: 0=AVX-512, 1=AVX2, 2=SSE4.2; AArch64: 0=NEON). fp16 selects the
+// fp16-storage CPU path on AArch64.
 YOLO_API void* yolo_open_ex2(const char* model_path, const char* backend, int threads, int fp16, int device) {
     g_error.clear();
     Handle* h = nullptr;
@@ -83,8 +105,16 @@ YOLO_API void* yolo_open_ex2(const char* model_path, const char* backend, int th
             delete h;
             return nullptr;
 #endif
+        } else if (be == "rknpu" || be == "rknn") {
+#ifdef YOLO_RKNPU
+            h->backend = make_rknpu_backend();
+#else
+            set_error("this build has no RKNPU backend");
+            delete h;
+            return nullptr;
+#endif
         } else {
-            h->backend = make_cpu_backend(threads, device);
+            h->backend = make_cpu_backend(threads, device, fp16 != 0);
         }
         h->backend->prepare(h->model);
 
