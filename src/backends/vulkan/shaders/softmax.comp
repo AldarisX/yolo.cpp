@@ -58,6 +58,10 @@ void main() {
     }
 #endif
     const float mx = sred[0];
+    // All invocations must read mx before sred is reused for the sum reduction.
+    // Some Intel drivers let a fast invocation overwrite sred[0] before a slower
+    // one has read it, producing a per-thread wrong scale.
+    barrier();
 
     float lsum = 0.0;
     for (int j = int(tid); j < P_W; j += 256) lsum += exp(float(x[base + j]) - mx);
