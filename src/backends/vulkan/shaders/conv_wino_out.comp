@@ -1,0 +1,91 @@
+// conv_wino_out.comp - Winograd F(4,3) inverse transform + epilogue (bias, SiLU, residual Add).
+//
+// F(4,3) inverse transform follows ncnn:
+//   Copyright 2022 Tencent
+//   SPDX-License-Identifier: BSD-3-Clause
+//
+// Input  M: fp32 [36][OC][T]
+// Output Y: fp16 [OC][OH][OW]
+// One invocation produces one 4x4 output tile for one output channel. Threads with consecutive
+// tile indices read the same plane/oc row contiguously (the M layout has T innermost), which
+// keeps the 36 plane loads coalesced within a warp.
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform PC { int v[32]; } pc;
+layout(binding = 0, std430) readonly buffer SM { float m_in[]; };
+layout(binding = 1, std430) readonly buffer SB { float16_t b[]; };
+layout(binding = 2, std430) readonly buffer SR { float16_t r[]; };
+layout(binding = 3, std430) writeonly buffer SY { float16_t y[]; };
+
+#define P_OH   pc.v[0]
+#define P_OW   pc.v[1]
+#define P_OC   pc.v[2]
+#define P_T    pc.v[3]
+#define P_TX   pc.v[4]
+#define P_ACT  pc.v[5]
+#define P_YOFF pc.v[6]
+#define P_BOFF pc.v[7]
+#define P_ROFF pc.v[8]
+#define P_TP   pc.v[9]
+
+const float SQ2 = 1.4142135623730951;
+
+// A^T applied to a 6-vector (the inverse transform, also used for both axes).
+void at4(float a0, float a1, float a2, float a3, float a4, float a5, out float o[4]) {
+    o[0] = a0 + a1 + a2 + a3 + a4;
+    o[1] = 0.5 * SQ2 * (a1 - a2) + SQ2 * (a3 - a4);
+    o[2] = 0.5 * (a1 + a2) + 2.0 * (a3 + a4);
+    o[3] = 0.25 * SQ2 * (a1 - a2) + 2.0 * SQ2 * (a3 - a4) + a5;
+}
+
+void main() {
+    const int T = P_T;
+    // Flatten (output channel, tile) so the plane loads are contiguous across the whole
+    // launch and small tile counts do not leave workgroups partly idle.
+    const int e = int(gl_GlobalInvocationID.x);
+    if (e >= P_OC * T) return;
+    const int oc = e / T;
+    const int t = e - oc * T;
+
+    const int ty = t / P_TX;
+    const int tx = t - ty * P_TX;
+    const int OH = P_OH;
+    const int OW = P_OW;
+    const int TP = P_TP;
+    const int planes = P_OC * TP;
+
+    // tmp = A^T * m (down each column of the 6x6 pointwise tile)
+    float tmp[4][6];
+    for (int j = 0; j < 6; j++) {
+        float a[6];
+        for (int i = 0; i < 6; i++) a[i] = m_in[(i * 6 + j) * planes + oc * TP + t];
+        float o[4];
+        at4(a[0], a[1], a[2], a[3], a[4], a[5], o);
+        for (int i = 0; i < 4; i++) tmp[i][j] = o[i];
+    }
+
+    const float bias = float(b[P_BOFF + oc]);
+    const int roff = P_ROFF;
+    const bool has_res = roff >= 0;
+    const int hw = OH * OW;
+
+    for (int i = 0; i < 4; i++) {
+        float o[4];
+        at4(tmp[i][0], tmp[i][1], tmp[i][2], tmp[i][3], tmp[i][4], tmp[i][5], o);
+        const int oy = ty * 4 + i;
+        if (oy >= OH) continue;
+        for (int j = 0; j < 4; j++) {
+            const int ox = tx * 4 + j;
+            if (ox >= OW) continue;
+            float v = o[j] + bias;
+            if (P_ACT == 1) v = v / (1.0 + exp(-v));
+            if (has_res) v += float(r[roff + oc * hw + oy * OW + ox]);
+            y[P_YOFF + oc * hw + oy * OW + ox] = float16_t(v);
+        }
+    }
+}

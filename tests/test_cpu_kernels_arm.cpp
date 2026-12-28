@@ -1,6 +1,6 @@
 // tests/test_cpu_kernels_arm.cpp - AArch64 NEON kernel and CPU target tests
-#include "cpu_kernels.h"
-#include "core.h"
+#include "backends/cpu/cpu_kernels.h"
+#include "core/base.h"
 
 #include <algorithm>
 #include <cmath>

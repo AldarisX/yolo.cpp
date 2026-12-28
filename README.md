@@ -13,6 +13,7 @@
 
 - [Ultralytics](https://github.com/ultralytics/ultralytics)：`.pt` 模型结构、YOLOv8/YOLO11/YOLO26 模块语义、Python API 兼容与数值参考。
 - [llama.cpp](https://github.com/ggml-org/llama.cpp)：多后端构建组织、HIP/ROCm 工具链处理、Vulkan shader 与调度/调优思路。
+- [ncnn](https://github.com/Tencent/ncnn)：Winograd F(4,3) 变换（Copyright 2022 Tencent，BSD-3-Clause）。
 - [PyTorch](https://github.com/pytorch/pytorch)：`.pt` zip/pickle/张量存储格式和 CPU/ROCm 精度对照基准。
 
 ## 构建
@@ -78,11 +79,11 @@ AArch64 以 Armv8.2-A + FEAT_FP16 为最低目标；`--fp16` 默认使用原生 
 
 ## 后端
 
-- **内置 CPU**：x86 用 AVX-512 / AVX2 / SSE4.2 运行时派发（需要 SSE4.2 或更高 ISA，无 scalar fallback）；AArch64 最低目标 Cortex-A55（Armv8.2-A + FEAT_FP16），NEON/FP16 算术在编译期启用（目标文件可含 FP16 算术指令），不再在运行时探测 FP16。`--cpu <auto|isa>` 显式选择目标（x86 的 `--avx512 0` 仍等于选择 AVX2）；`--fp16` 在 AArch64 上使用 fp16 存储，默认用 fp16 FMA 累加（`YOLO_CPU_F16_ACC=0` 改用 fp32 累加）；`--compare --fp16` 仍以 CPU fp32 为参考。
+- **内置 CPU**：x86 用 AVX-512 / AVX2 / SSE4.2 运行时派发（需要 SSE4.2 或更高 ISA，无 scalar fallback）；AArch64 最低目标 Cortex-A55（Armv8.2-A + FEAT_FP16），NEON/FP16 算术在编译期启用（目标文件可含 FP16 算术指令），不再在运行时探测 FP16。`--cpu <auto|isa>` 显式选择目标（x86 的 `--avx512 0` 仍等于选择 AVX2）；`--fp16` 在 AArch64 上使用 fp16 存储，默认用 fp16 FMA 累加（`YOLO_CPU_F16_ACC=0` 改用 fp32 累加）；`--compare --fp16` 仍以 CPU fp32 为参考。x86 默认物理核线程；通道 Split 零拷贝视图；Winograd F(2x3)/F(4x3) 为实验路径，默认关闭（`YOLO_CPU_WINO=23|43`）。
 - **oneDNN**：Conv、MatMul、Softmax 使用 oneDNN；`--fp16` 使用 fp16 Conv 路径；`--cpu-mask` / `YOLO_CPU_MASK` 仅影响该后端。
 - **HIP**：默认 MIOpen 卷积（可回退 im2col），`YOLO_HIP_CONV=hipdnn` 启用 hipDNN；支持 fp32/fp16。
 - **RKNPU**：基于 AXRKNPU 的纯 FP16 后端（RK3566/RK3568，Linux AArch64）。算子：Conv（dense/depthwise，含首层 compact C=3、低通道 C=8/N=4、fp32 bias、融合 SiLU）、Add/Concat/Split、MaxPool、Upsample、Sigmoid/SiLU、attention（per-head QK→scale→Softmax→PV）、MatMul/Transpose；权重在 `prepare()` 一次性打包，整图低层任务按节点分块提交，attention 按 head 拆分提交以避免超过 RKNPU 驱动 6 秒单 job 超时。RK3566 CNA 的稠密卷积要求 `W*(C/16-1) <= 2047`，超过时（YOLO11s/YOLO26s 的 `16.C3k2.cv1`：C=512,W=80）后端会自动把输入通道切分、分段卷积后做部分和 Add（并保留融合 SiLU/bias 语义），避免 CNA 内部计数溢出产生静默错误。attention 的 score scale 直接折叠进 `Program::softmax` 的 Exp 预缩放（不再发全张量 scale）；P/V 转置使用 `feature_to_normal` + identity MatMul 快速路径，400×400 转置从约 42 ms 降到约 8 ms，每个 attention head 的 NPU 计算从约 82 ms 降到约 30 ms。Detect 头中 `4+80` 通道的 Concat 没有设备消费者，在 `get()` 回读时按通道拼接。它不需要 `librknnrt.so`/RKNN-Toolkit2，也不会回退 CPU；不支持的 SoC（如当前尚未实现编码器的 RK3588）会在 `prepare()` 报错。`--fp16`/`Meta::fp16` 对输入、权重和激活一律强制 FP16。
-- **Vulkan**：内置 SPIR-V shader；支持 fp32/fp16；NVIDIA 默认 32-lane subgroup，AMD/Intel 保留原生宽度；默认 64x64 SIMT Conv schedule（保留少量设备/形状例外）。详细调优见 [docs/vulkan_cross_vendor.md](docs/vulkan_cross_vendor.md)。
+- **Vulkan**：内置 SPIR-V shader；支持 fp32/fp16。Winograd F(4,3) 默认用于 3x3s1（`YOLO_VK_WINO=off` 关闭），`YOLO_VK_COOPMAT=1` 启用 cooperative-matrix Winograd GEMM（默认关闭）。Subgroup 默认目标 32-lane，仅当原生宽度不是 32 时请求；`YOLO_VK_SUBGROUP=0|32|64` 可覆盖。默认 64x64 SIMT Conv schedule（保留少量设备/形状例外）。
 
 ## Python
 
@@ -119,7 +120,7 @@ python -m unittest tests.test_yolocpp -v
 
 ## 调试
 
-常用设置：`YOLO_INFO=1`、`YOLO_TRACE=1`、`YOLO_CPU=neon`（x86 为 `avx512|avx2|sse4.2`）、`YOLO_CPU_F16_ACC=0`、`YOLO_VK_DEVICE=<n|name>`、`YOLO_VK_F16_ACC=0`、`YOLO_HIP_CONV=im2col|hipdnn`、`YOLO_RKNPU_NODE=/dev/dri/card1`、`YOLO_RKNPU_CHUNK=<每 job 节点数>`、`YOLO_RKNPU_TRACE=1`。其他实验/诊断开关以源码中的 `getenv("YOLO_...")` 为准；其中部分会故意改变输出，仅用于计时或归因。
+常用设置：`YOLO_INFO=1`、`YOLO_TRACE=1`、`YOLO_CPU=neon`（x86 为 `avx512|avx2|sse4.2`）、`YOLO_CPU_F16_ACC=0`、`YOLO_VK_DEVICE=<n|name>`、`YOLO_VK_F16_ACC=0`、`YOLO_VK_WINO=auto|off|43`、`YOLO_VK_COOPMAT=1`、`YOLO_VK_SUBGROUP=0|32|64`、`YOLO_CPU_WINO=23|43`、`YOLO_HIP_CONV=im2col|hipdnn`、`YOLO_RKNPU_NODE=/dev/dri/card1`、`YOLO_RKNPU_CHUNK=<每 job 节点数>`、`YOLO_RKNPU_TRACE=1`。其他实验/诊断开关以源码中的 `getenv("YOLO_...")` 为准；其中部分会故意改变输出，仅用于计时或归因。
 
 ## 已知限制
 

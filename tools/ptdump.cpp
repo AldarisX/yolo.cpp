@@ -1,5 +1,8 @@
 // ptdump - inspect a torch .pt checkpoint: module tree, attributes, tensors
-#include "core.h"
+#include "format/pt.h"
+#include "format/pickle.h"
+#include "format/zip.h"
+#include "core/base.h"
 
 #include <cstdio>
 #include <string>

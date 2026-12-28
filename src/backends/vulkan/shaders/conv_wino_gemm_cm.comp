@@ -1,0 +1,65 @@
+// conv_wino_gemm_cm.comp - Winograd pointwise GEMM via VK_KHR_cooperative_matrix.
+//
+//   V: fp16 [P][K][TP]   (P=36, column-major A view for tiles)
+//   U: fp16 [P][K][N]    (row-major B view)
+//   M: fp32 [P][N][TP]   (column-major C view)
+//
+// One 32-lane subgroup computes one CM_M x CM_N fragment of one plane. TP and N are padded
+// by the host to fragment multiples (N is a multiple of 16 for all Winograd nodes; TP is
+// ceil(T/16)*16), so no boundary checks are needed. K is a multiple of CM_K for the same
+// reason. Accumulation is fp32; this is the optional YOLO_VK_COOPMAT=1 Winograd path.
+// References ncnn's Winograd cooperative-matrix kernel (Copyright 2022 Tencent, BSD-3-Clause).
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#ifndef CM_M
+#define CM_M 16
+#endif
+#ifndef CM_N
+#define CM_N 16
+#endif
+#ifndef CM_K
+#define CM_K 16
+#endif
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform PC { int v[32]; } pc;
+layout(binding = 0, std430) readonly buffer SV { float16_t v[]; };
+layout(binding = 1, std430) readonly buffer SU { float16_t u[]; };
+layout(binding = 2, std430) writeonly buffer SM { float mo[]; };
+
+#define P_K  pc.v[0]
+#define P_N  pc.v[1]
+#define P_TP pc.v[2]
+
+void main() {
+    const int p = int(gl_WorkGroupID.z);
+    const uint m0 = gl_WorkGroupID.x * uint(CM_M);
+    const uint n0 = gl_WorkGroupID.y * uint(CM_N);
+    const uint K = uint(P_K);
+    const uint N = uint(P_N);
+    const uint TP = uint(P_TP);
+    const uint pv = uint(p) * K * TP;
+    const uint pu = uint(p) * K * N;
+    const uint pm = uint(p) * N * TP;
+
+    coopmat<float16_t, gl_ScopeSubgroup, CM_M, CM_K, gl_MatrixUseA> a;
+    coopmat<float16_t, gl_ScopeSubgroup, CM_K, CM_N, gl_MatrixUseB> b;
+    coopmat<float, gl_ScopeSubgroup, CM_M, CM_N, gl_MatrixUseAccumulator> acc =
+        coopmat<float, gl_ScopeSubgroup, CM_M, CM_N, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint k0 = 0; k0 < K; k0 += uint(CM_K)) {
+        // A(m,k) at base + m + k*TP: ColumnMajor with stride TP.
+        coopMatLoad(a, v, pv + k0 * TP + m0, TP, gl_CooperativeMatrixLayoutColumnMajor);
+        // B(k,n) at base + k*N + n: RowMajor with stride N.
+        coopMatLoad(b, u, pu + k0 * N + n0, N, gl_CooperativeMatrixLayoutRowMajor);
+        acc = coopMatMulAdd(a, b, acc);
+    }
+    // C(m,n) at base + m + n*TP: ColumnMajor with stride TP.
+    coopMatStore(acc, mo, pm + n0 * TP + m0, TP, gl_CooperativeMatrixLayoutColumnMajor);
+}

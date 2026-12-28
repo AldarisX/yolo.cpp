@@ -1,0 +1,137 @@
+// vulkan_wino.cpp - Winograd F(4,3) planning and host weight transform.
+//
+// Shapes: 3x3 stride-1 dilation-1 pad-1 groups-1 convolution with fp16 storage and fp32
+// accumulation. The transformed planes are stored as fp32:
+//   V[p][ic][tile]  (input transform),  U[p][ic][oc] (transformed weights),
+//   M[p][oc][tile]  (GEMM output),       P = 36 = 6x6.
+// F(4,3) weight transform follows ncnn:
+//   Copyright 2022 Tencent
+//   SPDX-License-Identifier: BSD-3-Clause
+#include "backends/vulkan/vulkan_backend.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+namespace yolo {
+
+namespace {
+constexpr int kWinoP = 36;
+
+// G (6x3) from the standard F(4,3) transform pair (points 0, +-1, +-2, +-1/2, infinity).
+constexpr float kSq2 = 1.4142135623730951f;
+}
+
+void VkBackend::build_wino_plan(Model& m) {
+    wino_info_.assign(m.g.nodes.size(), WinoInfo{});
+    wino_w_.clear();
+    wino_v_ = VK_NULL_HANDLE;
+    wino_m_ = VK_NULL_HANDLE;
+
+    const char* env = getenv("YOLO_VK_WINO");
+    wino_mode_ = 1;
+    if (env && *env) {
+        const std::string v(env);
+        if (v == "0" || v == "off") wino_mode_ = 0;
+        else if (v == "1" || v == "43") wino_mode_ = 2;
+    }
+    if (!wino_mode_ || !fp16_) return;
+
+    std::vector<int> producer(m.tensors.size(), -1);
+    for (size_t i = 0; i < m.g.nodes.size(); i++)
+        for (int t : m.g.nodes[i].out)
+            if (t >= 0 && t < (int)producer.size()) producer[(size_t)t] = (int)i;
+
+    size_t max_v = 0, max_m = 0;
+    int selected = 0;
+    for (size_t ni = 0; ni < m.g.nodes.size(); ni++) {
+        const Node& nd = m.g.nodes[ni];
+        if (nd.op != Op::Conv || nd.in.size() < 3 || nd.out.empty()) continue;
+        const ConvAttrs a = nd.conv;
+        if (a.groups != 1 || a.kh != 3 || a.kw != 3 || a.sh != 1 || a.sw != 1 || a.dh != 1 || a.dw != 1 ||
+            a.ph != 1 || a.pw != 1)
+            continue;
+        const TensorDesc in = D(nd.in[0]), od = D(nd.out[0]);
+        if (in.n != 1 || od.n != 1) continue;
+        if (ni < f16_acc_node_.size() && f16_acc_node_[ni]) continue;  // legacy packed-fp16 mode keeps its path
+        // A Concat / virtual-2x-Upsample input is read through the arena's per-channel offset table;
+        // Winograd needs one contiguous [C][H][W] view, so those nodes keep the existing path.
+        const int pn = nd.in[0] >= 0 && nd.in[0] < (int)producer.size() ? producer[(size_t)nd.in[0]] : -1;
+        if (pn >= 0 && (m.g.nodes[(size_t)pn].op == Op::Concat || m.g.nodes[(size_t)pn].op == Op::Upsample))
+            continue;
+
+        const int tx = (od.w + 3) / 4;
+        const int ty = (od.h + 3) / 4;
+        const int t = tx * ty;
+        if (wino_mode_ == 1) {
+            if (in.c < wino_min_ic_ || od.c < wino_min_oc_ || t < wino_min_t_) continue;
+        } else {
+            if (in.c < 8 || od.c < 8 || t < 4) continue;
+        }
+
+        WinoInfo wi;
+        wi.t = t;
+        wi.tx = tx;
+        wi.ic = in.c;
+        wi.oc = od.c;
+        // Cooperative-matrix GEMM needs fp16 operands and K/N multiples of the fragment sizes.
+        // T is padded to 16 so every fragment is in-bounds; padded outputs are never read.
+        wi.cm = cm_wino_ && (in.c % 16 == 0) && (od.c % 16 == 0);
+        wi.tp = wi.cm ? ((t + 15) / 16) * 16 : t;
+        wino_info_[ni] = wi;
+        max_v = std::max(max_v, (size_t)kWinoP * (size_t)in.c * (size_t)wi.tp * (wi.cm ? 2 : 4));
+        max_m = std::max(max_m, (size_t)kWinoP * (size_t)od.c * (size_t)wi.tp * 4);
+        selected++;
+    }
+    if (!selected) return;
+    wino_v_ = make_buffer(std::max<VkDeviceSize>(max_v, 16));
+    wino_m_ = make_buffer(std::max<VkDeviceSize>(max_m, 16));
+    if (getenv("YOLO_INFO"))
+        fprintf(stderr, "vk: winograd F(4,3) on %d conv nodes, scratch V %.2f MB + M %.2f MB\n", selected,
+                (double)max_v / 1048576.0, (double)max_m / 1048576.0);
+}
+
+void VkBackend::upload_wino_weight(const Node& nd, int ni) {
+    Model& m = *model_;
+    const TensorDesc in = D(nd.in[0]), od = D(nd.out[0]);
+    const int ic = in.c, oc = od.c;
+    const std::vector<float>& w = m.tensors[(size_t)nd.in[1]].host;  // [OC][IC][3][3]
+    std::vector<float> uf((size_t)kWinoP * (size_t)ic * (size_t)oc, 0.0f);
+    for (int o = 0; o < oc; o++) {
+        for (int i = 0; i < ic; i++) {
+            const float* g = &w[((size_t)o * ic + i) * 9];
+            float t[6][3];
+            for (int c = 0; c < 3; c++) {
+                const float g0 = g[c], g1 = g[3 + c], g2 = g[6 + c];
+                t[0][c] = g0;
+                t[1][c] = (-2.0f / 3.0f) * g0 + (-kSq2 / 3.0f) * g1 + (-1.0f / 3.0f) * g2;
+                t[2][c] = (-2.0f / 3.0f) * g0 + (kSq2 / 3.0f) * g1 + (-1.0f / 3.0f) * g2;
+                t[3][c] = (1.0f / 6.0f) * g0 + (kSq2 / 6.0f) * g1 + (1.0f / 3.0f) * g2;
+                t[4][c] = (1.0f / 6.0f) * g0 + (-kSq2 / 6.0f) * g1 + (1.0f / 3.0f) * g2;
+                t[5][c] = g2;
+            }
+            for (int r = 0; r < 6; r++) {
+                const float t0 = t[r][0], t1 = t[r][1], t2 = t[r][2];
+                float u[6];
+                u[0] = t0;
+                u[1] = (-2.0f / 3.0f) * t0 + (-kSq2 / 3.0f) * t1 + (-1.0f / 3.0f) * t2;
+                u[2] = (-2.0f / 3.0f) * t0 + (kSq2 / 3.0f) * t1 + (-1.0f / 3.0f) * t2;
+                u[3] = (1.0f / 6.0f) * t0 + (kSq2 / 6.0f) * t1 + (1.0f / 3.0f) * t2;
+                u[4] = (1.0f / 6.0f) * t0 + (-kSq2 / 6.0f) * t1 + (1.0f / 3.0f) * t2;
+                u[5] = t2;
+                for (int c = 0; c < 6; c++)
+                    uf[((size_t)(r * 6 + c) * ic + i) * oc + o] = u[c];
+            }
+        }
+    }
+    if (wino_info_[ni].cm) {
+        std::vector<uint16_t> h16(uf.size());
+        for (size_t k = 0; k < uf.size(); k++) h16[k] = f2h(uf[k]);
+        stage_push(h16.data(), (VkDeviceSize)h16.size() * 2, wino_w_[(int)ni]);
+    } else {
+        stage_push(uf.data(), (VkDeviceSize)uf.size() * 4, wino_w_[(int)ni]);
+    }
+}
+
+}  // namespace yolo

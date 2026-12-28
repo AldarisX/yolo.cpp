@@ -1,0 +1,111 @@
+// conv_wino_gemm.comp - batched Winograd GEMM over the 36 pointwise planes (F(4,3)).
+//
+//   V: fp32 [P][K][T]   (P = 36, K = input channels, T = tiles)
+//   U: fp32 [P][K][N]   (N = output channels, transposed weight layout)
+//   M: fp32 [P][N][T]
+//
+// One workgroup computes a BM x BN tile of one plane (plane = workgroup z). Threads are
+// 16 x 16; each thread holds an RM x RN fp32 register block (RM = BM/16, RN = BN/16, so
+// BM=64/BN=64 -> 4x4, BM=32/BN=64 -> 2x4). A and B k-slices live in fp32 shared memory;
+// all accumulation is fp32. BM=32 is selected for small tile counts (T<=32,
+// e.g. 20x20 feature maps have T=25), where BM=64 wastes 61% of the GEMM rows.
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#ifndef WINO_BN
+#define WINO_BN 64
+#endif
+#ifndef WINO_BM
+#define WINO_BM 64
+#endif
+#ifndef WINO_THREADS
+#define WINO_THREADS 256
+#endif
+
+#define BM WINO_BM
+#ifndef WINO_BK
+#define WINO_BK 32
+#endif
+#define BK WINO_BK
+#define THREADS WINO_THREADS
+#define TY (WINO_THREADS / 16)
+#define RN (WINO_BN / TY)
+#define RM (WINO_BM / 16)
+
+layout(local_size_x = THREADS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform PC { int v[32]; } pc;
+layout(binding = 0, std430) readonly buffer SV { float v[]; };
+layout(binding = 1, std430) readonly buffer SU { float u[]; };
+// The inverse transform sums 36 planes with coefficients up to 2*sqrt(2); keeping the GEMM
+// output in fp32 avoids rounding each plane to fp16 before that amplification.
+layout(binding = 2, std430) writeonly buffer SM { float mo[]; };
+
+#define P_T pc.v[0]
+#define P_K pc.v[1]
+#define P_N pc.v[2]
+
+shared float sA[BK][BM];
+shared float sB[BK][WINO_BN];
+
+void main() {
+    const int tid = int(gl_LocalInvocationIndex);
+    const int p = int(gl_WorkGroupID.z);
+    const int m0 = int(gl_WorkGroupID.x) * BM;
+    const int n0 = int(gl_WorkGroupID.y) * WINO_BN;
+    const int T = P_T;
+    const int K = P_K;
+    const int N = P_N;
+    if (m0 >= T || n0 >= N) return;
+
+    const int tx = tid & 15;   // tile group: tx*RM .. tx*RM+RM-1
+    const int ty = tid >> 4;   // oc group:  ty*RN .. ty*RN+RN-1 (TY groups)
+
+    float acc[RM][RN];
+    for (int i = 0; i < RM; i++)
+        for (int j = 0; j < RN; j++) acc[i][j] = 0.0;
+
+    const int pv = p * K * T;
+    const int pu = p * K * N;
+    const int pm = p * N * T;
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        for (int q = 0; q < (BK * BM) / THREADS; q++) {
+            const int e = tid + q * THREADS;
+            const int kk = e / BM;
+            const int mm = e - kk * BM;
+            const int k = k0 + kk;
+            const int m = m0 + mm;
+            sA[kk][mm] = (k < K && m < T) ? v[pv + k * T + m] : 0.0;
+        }
+        for (int q = 0; q < (BK * WINO_BN) / THREADS; q++) {
+            const int e = tid + q * THREADS;
+            const int kk = e / WINO_BN;
+            const int nn = e - kk * WINO_BN;
+            const int k = k0 + kk;
+            const int n = n0 + nn;
+            sB[kk][nn] = (k < K && n < N) ? u[pu + k * N + n] : 0.0;
+        }
+        barrier();
+        for (int kk = 0; kk < BK; kk++) {
+            float a[RM];
+            float b[RN];
+            for (int i = 0; i < RM; i++) a[i] = sA[kk][tx * RM + i];
+            for (int j = 0; j < RN; j++) b[j] = sB[kk][ty * RN + j];
+            for (int i = 0; i < RM; i++)
+                for (int j = 0; j < RN; j++) acc[i][j] = fma(a[i], b[j], acc[i][j]);
+        }
+        barrier();
+    }
+
+    for (int j = 0; j < RN; j++) {
+        const int n = n0 + ty * RN + j;
+        if (n >= N) continue;
+        for (int i = 0; i < RM; i++) {
+            const int m = m0 + tx * RM + i;
+            if (m < T) mo[pm + n * T + m] = acc[i][j];
+        }
+    }
+}
