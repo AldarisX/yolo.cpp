@@ -7,8 +7,8 @@
 // layers and 64x32/64 for narrow layers. Each thread holds a 4 x (TN / (THREADS/16))
 // register block; A/B k-slices live in shared memory.
 // Both staging passes read four elements at a time through an aligned vec4 / f16vec4 view:
-//   * B: the weight address P_WOFF + kk*P_OC + (n0 + 4j) is 4-element aligned for every layer
-//     (P_OC and n0 are multiples of 4), so it is a plain aligned load.
+//   * B: the weight address P_WOFF + kk*P_OCS + (n0 + 4j) is 4-element aligned for every layer
+//     (the padded row stride P_OCS and n0 are multiples of 4), so it is a plain aligned load.
 //   * A: the four neighbouring output positions are contiguous in the input whenever they stay
 //     inside one output row and the convolution does not skip columns (stride 1). Aligned fp16
 //     quads need one vector load; unaligned quads need two loads plus a branchless shift. The
@@ -120,6 +120,7 @@ layout(binding = 5, std430) readonly buffer SR { ST r[]; };  // optional residua
 #define P_PH    pc.v[16]
 #define P_PW    pc.v[17]
 #define P_ROFF  pc.v[18]
+#define P_OCS   pc.v[19]  // padded output-channel stride of the transposed weight rows
 
 shared V4 sA[BK][TM / 4]; // four positions / channels per entry
 shared V4 sB[BK][TN / 4];
@@ -203,11 +204,15 @@ void main() {
                             av = (r == 1) ? t1 : ((r == 2) ? t2 : t3);
                         }
 #else
-                        const V4 b = x4[(base >> 2) + 1];
-                        const V4 t1 = V4(a.y, a.z, a.w, b.x);
-                        const V4 t2 = V4(a.z, a.w, b.x, b.y);
-                        const V4 t3 = V4(a.w, b.x, b.y, b.z);
-                        av = (r == 0) ? a : ((r == 1) ? t1 : ((r == 2) ? t2 : t3));
+                        if (r == 0) {
+                            av = a;
+                        } else {
+                            const V4 b = x4[(base >> 2) + 1];
+                            const V4 t1 = V4(a.y, a.z, a.w, b.x);
+                            const V4 t2 = V4(a.z, a.w, b.x, b.y);
+                            const V4 t3 = V4(a.w, b.x, b.y, b.z);
+                            av = (r == 1) ? t1 : ((r == 2) ? t2 : t3);
+                        }
 #endif
                     } else if (up2 && contig && inside) {
                         const int source_w = max(P_IW >> 1, 1);
@@ -253,7 +258,7 @@ void main() {
 #if CONV_NOBSTAGE
                 bv = V4(0.25);
 #else
-                if (kk < P_K) bv = w4[(P_WOFF + kk * P_OC + n0 + nn) >> 2];
+                if (kk < P_K) bv = w4[(P_WOFF + kk * P_OCS + n0 + nn) >> 2];
 #endif
                 sB[qk][nn >> 2] = bv;
             }

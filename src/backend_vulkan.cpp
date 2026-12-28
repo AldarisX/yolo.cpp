@@ -1481,7 +1481,11 @@ void VkBackend::prepare(Model& m) {
         const int icg = in.c / a.groups, ocg = od.c / a.groups;
         const int64_t K = (int64_t)icg * a.kh * a.kw;
         const int KpadW = ((K + 63) / 64) * 64 + 64;  // slack for the 16x16 k-tiles the CM path loads directly
-        const VkDeviceSize wbytes = (VkDeviceSize)KpadW * ocg * esz();
+        // The SIMT and patch kernels load weights as vec4, so the transposed [K][OC] rows must
+        // start on a 4-element boundary. A detect head with nc not a multiple of 4 (e.g. 14
+        // classes -> 4*16+14 = 78 output channels) would otherwise misalign every odd row.
+        const int oc_pad = (ocg + 3) & ~3;
+        const VkDeviceSize wbytes = (VkDeviceSize)KpadW * oc_pad * esz();
         const VkDeviceSize kbytes = (VkDeviceSize)K * 8;
         wt_[ni] = make_buffer(wbytes);
         kof_[ni] = make_buffer(kbytes);
@@ -1713,24 +1717,25 @@ void VkBackend::upload_weights() {
         if (a.groups == in.c && a.groups == od.c) continue;
         const int icg = in.c / a.groups, ocg = od.c / a.groups;
         const int K = icg * a.kh * a.kw;
+        const int oc_pad = (ocg + 3) & ~3;
         const int64_t ksize = (int64_t)icg * a.kh * a.kw;
         const std::vector<float>& w = m.tensors[(size_t)nd.in[1]].host;
 
-        const size_t total = (size_t)a.groups * (size_t)K * (size_t)ocg;
+        const size_t total = (size_t)a.groups * (size_t)K * (size_t)oc_pad;
         if (fp16_) {
-            h16.resize(total);
+            h16.assign(total, 0);
             for (int g = 0; g < a.groups; g++)
                 for (int k = 0; k < K; k++)
                     for (int oc = 0; oc < ocg; oc++)
-                        h16[((size_t)g * K + k) * ocg + oc] =
+                        h16[((size_t)g * K + k) * oc_pad + oc] =
                             f2h(w[((size_t)g * ocg + oc) * ksize + k]);
             stage_push(h16.data(), (VkDeviceSize)total * 2, wt_[ni]);
         } else {
-            std::vector<float> wf(total);
+            std::vector<float> wf(total, 0.0f);
             for (int g = 0; g < a.groups; g++)
                 for (int k = 0; k < K; k++)
                     for (int oc = 0; oc < ocg; oc++)
-                        wf[((size_t)g * K + k) * ocg + oc] = w[((size_t)g * ocg + oc) * ksize + k];
+                        wf[((size_t)g * K + k) * oc_pad + oc] = w[((size_t)g * ocg + oc) * ksize + k];
             stage_push(wf.data(), (VkDeviceSize)total * 4, wt_[ni]);
         }
 
@@ -1775,6 +1780,7 @@ void VkBackend::lower_conv(const Node& nd, int ni) {
     const int M = od.h * od.w;
     const int groups = a.groups;
     const int ocg = od.c / groups, icg = in.c / groups;
+    const int oc_pad = (ocg + 3) & ~3;  // weight row stride, see prepare()
     const int K = icg * a.kh * a.kw;
     const auto add_it = fused_add_.find(ni);
     const bool fuse_add = add_it != fused_add_.end() && !cm_conv_;
@@ -1924,6 +1930,7 @@ void VkBackend::lower_conv(const Node& nd, int ni) {
         c.push[16] = a.ph;
         c.push[17] = a.pw;
         c.push[18] = fuse_add ? (int)rview : -1;
+        c.push[19] = oc_pad;
         write_ds(c.ds, {xbuf, wt_[(int)ni], kof_[(int)ni], tensor_buf_[(size_t)nd.in[2]], ybuf, rbuf}, 4);
         return;
     }
@@ -2058,7 +2065,7 @@ void VkBackend::lower_conv(const Node& nd, int ni) {
             c.push[5] = M;
             c.push[6] = a.act;
             c.push[7] = (int)(xview + g * icg * in.h * in.w);
-            c.push[8] = g * K * ocg;
+            c.push[8] = g * K * oc_pad;
             c.push[9] = ybase + g * ocg * M;
             c.push[10] = g * ocg;
             c.push[11] = a.sh;
@@ -2077,7 +2084,7 @@ void VkBackend::lower_conv(const Node& nd, int ni) {
             c.push[7] = M;
             c.push[8] = a.act;
             c.push[9] = (int)(xview + g * icg * in.h * in.w);
-            c.push[10] = g * K * ocg;
+            c.push[10] = g * K * oc_pad;
             c.push[11] = ybase + g * ocg * M;
             c.push[12] = g * ocg;
             c.push[13] = (int)nsub_;
@@ -2087,6 +2094,7 @@ void VkBackend::lower_conv(const Node& nd, int ni) {
             c.push[17] = a.pw;
         }
         c.push[18] = fuse_add ? (int)rview : -1;
+        c.push[19] = oc_pad;
         write_ds(c.ds, {xbuf, wt_[(int)ni], kof_[(int)ni], tensor_buf_[(size_t)nd.in[2]], ybuf, rbuf}, 4);
         if (cat_in) {
             // the descriptor binds the arena, but the frame's dependency tracking has to know
@@ -2434,6 +2442,11 @@ void VkBackend::build_views() {
             }
             if (!ok) break;
         }
+        // Split aliases keep a raw element offset into the source tensor. The vectorised
+        // elementwise and 1x1 direct-A kernels load four elements at a time, so only alias
+        // offsets that are 4-element aligned; anything else stays a materialised copy.
+        for (const CopyRun& r : split_runs(m, nd))
+            if (r.src_base % 4 != 0) { ok = false; break; }
         if (!ok) continue;
 
         for (const CopyRun& r : split_runs(m, nd)) {

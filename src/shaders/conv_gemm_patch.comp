@@ -61,6 +61,7 @@ layout(binding = 5, std430) readonly buffer SR { ST r[]; };
 #define P_BOFF  pc.v[12]
 #define P_NT    pc.v[13]
 #define P_ROFF  pc.v[18]
+#define P_OCS   pc.v[19]  // padded output-channel stride of the transposed weight rows
 
 shared ST sPatch[CHB][KHALO][KHALO_STRIDE];
 shared V4 sW[KS * KS][CHB][WV];
@@ -113,10 +114,10 @@ void main() {
             const int oc = n0 + vv * 4;
             V4 wv = V4(0.0);
             if (c < IC && oc + 3 < P_OC) {
-                wv = w4[(P_WOFF + (c * 9 + tap) * P_OC + oc) >> 2];
+                wv = w4[(P_WOFF + (c * 9 + tap) * P_OCS + oc) >> 2];
             } else if (c < IC) {
                 for (int i = 0; i < 4 && oc + i < P_OC; i++) {
-                    const int e = P_WOFF + (c * 9 + tap) * P_OC + oc + i;
+                    const int e = P_WOFF + (c * 9 + tap) * P_OCS + oc + i;
                     wv[i] = w4[e >> 2][e & 3];
                 }
             }

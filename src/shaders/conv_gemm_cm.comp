@@ -72,6 +72,7 @@ layout(binding = 4, std430) writeonly buffer SY { float16_t y[]; };
 #define P_SW    pc.v[12]
 #define P_PH    pc.v[13]
 #define P_PW    pc.v[14]
+#define P_OCS   pc.v[19]  // padded output-channel stride of the transposed weight rows
 
 shared float16_t sW[BOC * WSTR];
 shared float16_t sX[BK * XSTR];
@@ -109,7 +110,7 @@ void main() {
             const int k = kb + int(kk);
             float val = 0.0;
             if (gn < uint(P_OC) && k < P_K)
-                val = float(w[P_WOFF + k * P_OC + int(gn)]);
+                val = float(w[P_WOFF + k * P_OCS + int(gn)]);
             sW[oc * WSTR + kk] = float16_t(val);
         }
 
