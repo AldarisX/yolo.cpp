@@ -348,7 +348,7 @@ static void conv_gemm_f16acc(const uint16_t* __restrict w, const uint16_t* __res
 
 const CpuKernels16& kernels_neon_f16acc() {
     static const CpuKernels16 k{"neon+fp16acc", gemm_f16acc, kernels_neon_f16().silu_inplace, conv_gemm_f16acc,
-                                nullptr, nullptr, true, kernels_neon_f16().matmul_block, true};
+                                nullptr, nullptr, nullptr, nullptr, true, kernels_neon_f16().matmul_block, true};
     return k;
 }
 

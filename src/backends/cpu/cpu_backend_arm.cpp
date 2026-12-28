@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -325,7 +326,546 @@ public:
                 fprintf(stderr, "winograd: %s (conv %.1f GFLOP)\n", wino_on_ ? "on" : "off",
                         2.0 * conv_macs / 1e9);
         }
+        prepare_winograd6(m);
         if constexpr (std::is_same_v<T, float>) prepare_winograd(m);
+    }
+
+    // ---- Winograd F(6x6,3x3) ---------------------------------------------
+    // ncnn's ARM Winograd choice for 3x3 stride-1 layers with small channel counts.  F(6,3)
+    // needs 64 pointwise products for 36 outputs (vs 9*36 = 324 for direct convolution), a
+    // 5.06x multiply reduction.  The transform constants and the input/output identities are
+    // taken from ncnn's convolution_3x3_winograd_fp16s.h (Bifrost/Cortex-A55 friendly scaling):
+    //   V = B^T d B,  U = G g G^T,  Y = A^T (U . V) A
+    // and are shared by the fp32 and fp16-storage paths; the pointwise GEMM uses the same
+    // packed kernel as the direct path.
+    static inline void wino6_input1d(const float r[8], float o[8]) {
+        const float r0 = r[0], r1 = r[1], r2 = r[2], r3 = r[3];
+        const float r4 = r[4], r5 = r[5], r6 = r[6], r7 = r[7];
+        o[0] = r0 - 5.25f * r2 + 5.25f * r4 - r6;
+        o[1] = r1 + r2 - 4.25f * r3 - 4.25f * r4 + r5 + r6;
+        o[2] = -r1 + r2 + 4.25f * r3 - 4.25f * r4 - r5 + r6;
+        o[3] = 0.5f * r1 + 0.25f * r2 - 2.5f * r3 - 1.25f * r4 + 2.f * r5 + r6;
+        o[4] = -0.5f * r1 + 0.25f * r2 + 2.5f * r3 - 1.25f * r4 - 2.f * r5 + r6;
+        o[5] = 2.f * r1 + 4.f * r2 - 2.5f * r3 - 5.f * r4 + 0.5f * r5 + r6;
+        o[6] = -2.f * r1 + 4.f * r2 + 2.5f * r3 - 5.f * r4 - 0.5f * r5 + r6;
+        o[7] = -r1 + 5.25f * r3 - 5.25f * r5 + r7;
+    }
+
+    static inline void wino6_output1d(const float m[8], float o[6]) {
+        const float m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3];
+        const float m4 = m[4], m5 = m[5], m6 = m[6], m7 = m[7];
+        const float s1 = m1 + m2, d1 = m1 - m2;
+        const float s2 = m3 + m4, d2 = m3 - m4;
+        const float s3 = m5 + m6, d3 = m5 - m6;
+        o[0] = m0 + s1 + s2 + 32.f * s3;
+        o[1] = d1 + 2.f * d2 + 16.f * d3;
+        o[2] = s1 + 4.f * s2 + 8.f * s3;
+        o[3] = d1 + 8.f * d2 + 4.f * d3;
+        o[4] = s1 + 16.f * s2 + 2.f * s3;
+        o[5] = m7 + d1 + 32.f * d2 + d3;
+    }
+
+#if YOLO_CPU_NEON
+    // Four tiles per vector.  The transform is arithmetic-only and lane-independent, so it maps
+    // directly to NEON once the 8x8 windows have been gathered into [row][col][tile] order.
+    static inline void wino6_input1d4(const float32x4_t r[8], float32x4_t o[8]) {
+        const float32x4_t r0 = r[0], r1 = r[1], r2 = r[2], r3 = r[3];
+        const float32x4_t r4 = r[4], r5 = r[5], r6 = r[6], r7 = r[7];
+        const float32x4_t t12a = vaddq_f32(vsubq_f32(r2, vmulq_n_f32(r4, 4.25f)), r6);
+        const float32x4_t t12b = vaddq_f32(vsubq_f32(r1, vmulq_n_f32(r3, 4.25f)), r5);
+        const float32x4_t t34a = vaddq_f32(vsubq_f32(r6, vmulq_n_f32(r4, 1.25f)), vmulq_n_f32(r2, 0.25f));
+        const float32x4_t t34b = vaddq_f32(vsubq_f32(vmulq_n_f32(r1, 0.5f), vmulq_n_f32(r3, 2.5f)),
+                                           vmulq_n_f32(r5, 2.f));
+        const float32x4_t t56a = vaddq_f32(vsubq_f32(vmulq_n_f32(r2, 4.f), vmulq_n_f32(r4, 5.f)), r6);
+        const float32x4_t t56b = vaddq_f32(vsubq_f32(vmulq_n_f32(r1, 2.f), vmulq_n_f32(r3, 2.5f)),
+                                           vmulq_n_f32(r5, 0.5f));
+        o[0] = vaddq_f32(vsubq_f32(r0, r6), vmulq_n_f32(vsubq_f32(r4, r2), 5.25f));
+        o[1] = vaddq_f32(t12a, t12b);
+        o[2] = vsubq_f32(t12a, t12b);
+        o[3] = vaddq_f32(t34a, t34b);
+        o[4] = vsubq_f32(t34a, t34b);
+        o[5] = vaddq_f32(t56a, t56b);
+        o[6] = vsubq_f32(t56a, t56b);
+        o[7] = vaddq_f32(vsubq_f32(r7, r1), vmulq_n_f32(vsubq_f32(r3, r5), 5.25f));
+    }
+
+    static inline void wino6_output1d4(const float32x4_t m[8], float32x4_t o[6]) {
+        const float32x4_t m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3];
+        const float32x4_t m4 = m[4], m5 = m[5], m6 = m[6], m7 = m[7];
+        const float32x4_t s1 = vaddq_f32(m1, m2), d1 = vsubq_f32(m1, m2);
+        const float32x4_t s2 = vaddq_f32(m3, m4), d2 = vsubq_f32(m3, m4);
+        const float32x4_t s3 = vaddq_f32(m5, m6), d3 = vsubq_f32(m5, m6);
+        o[0] = vaddq_f32(vaddq_f32(vaddq_f32(m0, s1), s2), vmulq_n_f32(s3, 32.f));
+        o[1] = vaddq_f32(vaddq_f32(d1, vmulq_n_f32(d2, 2.f)), vmulq_n_f32(d3, 16.f));
+        o[2] = vaddq_f32(vaddq_f32(s1, vmulq_n_f32(s2, 4.f)), vmulq_n_f32(s3, 8.f));
+        o[3] = vaddq_f32(vaddq_f32(d1, vmulq_n_f32(d2, 8.f)), vmulq_n_f32(d3, 4.f));
+        o[4] = vaddq_f32(vaddq_f32(s1, vmulq_n_f32(s2, 16.f)), vmulq_n_f32(s3, 2.f));
+        o[5] = vaddq_f32(vaddq_f32(vaddq_f32(m7, d1), vmulq_n_f32(d2, 32.f)), d3);
+    }
+
+    // fp16 path: eight tiles per half8 vector, keeping the transform in fp16 arithmetic like
+    // ncnn's conv3x3s1_winograd63_*_fp16sa kernels.  Only the final bias/SiLU epilogue runs in
+    // fp32 so it matches the direct fp16 paths.
+    static inline float16x8_t wino6_mulh(float16x8_t v, float c) {
+        return vmulq_f16(v, vdupq_n_f16((__fp16)c));
+    }
+
+    static inline void wino6_input1d8h(const float16x8_t r[8], float16x8_t o[8]) {
+        const float16x8_t r0 = r[0], r1 = r[1], r2 = r[2], r3 = r[3];
+        const float16x8_t r4 = r[4], r5 = r[5], r6 = r[6], r7 = r[7];
+        const float16x8_t t12a = vaddq_f16(vsubq_f16(r2, wino6_mulh(r4, 4.25f)), r6);
+        const float16x8_t t12b = vaddq_f16(vsubq_f16(r1, wino6_mulh(r3, 4.25f)), r5);
+        const float16x8_t t34a = vaddq_f16(vsubq_f16(r6, wino6_mulh(r4, 1.25f)), wino6_mulh(r2, 0.25f));
+        const float16x8_t t34b = vaddq_f16(vsubq_f16(wino6_mulh(r1, 0.5f), wino6_mulh(r3, 2.5f)),
+                                           wino6_mulh(r5, 2.f));
+        const float16x8_t t56a = vaddq_f16(vsubq_f16(wino6_mulh(r2, 4.f), wino6_mulh(r4, 5.f)), r6);
+        const float16x8_t t56b = vaddq_f16(vsubq_f16(wino6_mulh(r1, 2.f), wino6_mulh(r3, 2.5f)),
+                                           wino6_mulh(r5, 0.5f));
+        o[0] = vaddq_f16(vsubq_f16(r0, r6), wino6_mulh(vsubq_f16(r4, r2), 5.25f));
+        o[1] = vaddq_f16(t12a, t12b);
+        o[2] = vsubq_f16(t12a, t12b);
+        o[3] = vaddq_f16(t34a, t34b);
+        o[4] = vsubq_f16(t34a, t34b);
+        o[5] = vaddq_f16(t56a, t56b);
+        o[6] = vsubq_f16(t56a, t56b);
+        o[7] = vaddq_f16(vsubq_f16(r7, r1), wino6_mulh(vsubq_f16(r3, r5), 5.25f));
+    }
+
+    static inline void wino6_output1d8h(const float16x8_t m[8], float16x8_t o[6]) {
+        const float16x8_t m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3];
+        const float16x8_t m4 = m[4], m5 = m[5], m6 = m[6], m7 = m[7];
+        const float16x8_t s1 = vaddq_f16(m1, m2), d1 = vsubq_f16(m1, m2);
+        const float16x8_t s2 = vaddq_f16(m3, m4), d2 = vsubq_f16(m3, m4);
+        const float16x8_t s3 = vaddq_f16(m5, m6), d3 = vsubq_f16(m5, m6);
+        o[0] = vaddq_f16(vaddq_f16(vaddq_f16(m0, s1), s2), wino6_mulh(s3, 32.f));
+        o[1] = vaddq_f16(vaddq_f16(d1, wino6_mulh(d2, 2.f)), wino6_mulh(d3, 16.f));
+        o[2] = vaddq_f16(vaddq_f16(s1, wino6_mulh(s2, 4.f)), wino6_mulh(s3, 8.f));
+        o[3] = vaddq_f16(vaddq_f16(d1, wino6_mulh(d2, 8.f)), wino6_mulh(d3, 4.f));
+        o[4] = vaddq_f16(vaddq_f16(s1, wino6_mulh(s2, 16.f)), wino6_mulh(s3, 2.f));
+        o[5] = vaddq_f16(vaddq_f16(vaddq_f16(m7, d1), wino6_mulh(d2, 32.f)), d3);
+    }
+#endif
+
+    static inline void wino6_weight1d(const float r[3], float o[8]) {
+        const float r0 = r[0], r1 = r[1], r2 = r[2];
+        const float k0 = 2.f / 9.f, k1 = 1.f / 45.f, k2 = 2.f / 45.f;
+        const float k3 = 1.f / 90.f, k4 = 1.f / 180.f;
+        o[0] = r0;
+        o[1] = -(r0 + r1 + r2) * k0;
+        o[2] = (-r0 + r1 - r2) * k0;
+        o[3] = r0 * k3 + r1 * k1 + r2 * k2;
+        o[4] = r0 * k3 - r1 * k1 + r2 * k2;
+        o[5] = r0 * k1 + r1 * k3 + r2 * k4;
+        o[6] = r0 * k1 - r1 * k3 + r2 * k4;
+        o[7] = r2;
+    }
+
+    bool wino6_ok(const ConvAttrs& a, const TensorDesc& in, const TensorDesc& od) {
+        if (!wino6_on_) return false;
+        if (a.kh != 3 || a.kw != 3 || a.sh != 1 || a.sw != 1 || a.dh != 1 || a.dw != 1) return false;
+        if (a.groups != 1 || in.n != 1) return false;
+        if (od.h < 6 || od.w < 6) return false;
+        if (in.c < wino6_min_ch_ || od.c < wino6_min_ch_) return false;
+        const int th = (od.h + 5) / 6, tw = (od.w + 5) / 6;
+        if (th * tw < wino6_min_tiles_) return false;
+        // ncnn picks F(6,3) for <=128 channels and F(4,3) above that; keeping this limit also
+        // bounds the fp16 transform error growth and the transformed-weight footprint.
+        if (wino6_maxc_ > 0 && (in.c > wino6_maxc_ || od.c > wino6_maxc_)) return false;
+        return true;
+    }
+
+    void prepare_winograd6(Model& m) {
+        w6u_.clear();
+        w6v_.clear();
+        w6m_.clear();
+        w6zero_.clear();
+        wino6_on_ = false;
+        const char* ev = getenv("YOLO_WINO6");
+        bool enabled = false;
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64__)
+        enabled = true;
+#endif
+        if (ev && *ev) enabled = std::atoi(ev) != 0;
+        if (!enabled) return;
+        const char* mc = getenv("YOLO_WINO6_MAXC");
+        wino6_maxc_ = (mc && *mc) ? std::atoi(mc) : (std::is_same_v<T, uint16_t> ? 128 : 256);
+        const char* mch = getenv("YOLO_WINO6_MIN_CH");
+        wino6_min_ch_ = (mch && *mch) ? std::atoi(mch) : (std::is_same_v<T, uint16_t> ? 32 : 16);
+        const char* mt = getenv("YOLO_WINO6_MIN_TILES");
+        // On AArch64 the direct fp16 GEMM is already efficient; F(6,3) only pays off for the
+        // high-resolution 80x80 3x3 layers.  The fp32 GEMM has more headroom, so it can use
+        // Winograd from the 40x40/20x20 layers as well.
+        wino6_min_tiles_ = (mt && *mt) ? std::atoi(mt) : (std::is_same_v<T, uint16_t> ? 100 : 4);
+        wino6_on_ = true;
+        size_t max_v = 0, max_m = 0, max_oc = 0;
+        int ncand = 0;
+        for (auto& nd : m.g.nodes) {
+            if (nd.op != Op::Conv) continue;
+            const TensorDesc& in = m.D(nd.in[0]);
+            const TensorDesc& od = m.D(nd.out[0]);
+            if (!wino6_ok(nd.conv, in, od)) continue;
+            const int th = (od.h + 5) / 6, tw = (od.w + 5) / 6;
+            const int ntiles = th * tw;
+            if (ntiles < 4) continue;
+            const int oc = od.c, ic = in.c;
+            const size_t planes = 64;
+            const bool packed = kernels_->w_packed;
+            const int kblock = std::is_same_v<T, uint16_t> ? 8 : 4;
+            const size_t oc_pad = packed ? (size_t)((oc + kblock - 1) / kblock) * kblock : (size_t)oc;
+            auto& u = w6u_[nd.in[1]];
+            if (u.empty()) {
+                const float* w = m.T(nd.in[1]).host.data();
+                u.assign(planes * oc_pad * (size_t)ic, T{});
+                // Transform directly into the final (possibly oc-blocked) layout; a separate
+                // temporary and a second packing pass used to make this both slower and more
+                // memory-hungry on large models.
+                par(oc, [&](int o) {
+                    for (int i = 0; i < ic; i++) {
+                        const float* g = w + ((size_t)o * ic + i) * 9;
+                        float t[8][3], z[8];
+                        for (int c = 0; c < 3; c++) {
+                            const float r[3] = {g[c], g[3 + c], g[6 + c]};
+                            wino6_weight1d(r, z);
+                            for (int p = 0; p < 8; p++) t[p][c] = z[p];
+                        }
+                        for (int p = 0; p < 8; p++) {
+                            wino6_weight1d(t[p], z);
+                            for (int q = 0; q < 8; q++) {
+                                const size_t pp = (size_t)(p * 8 + q);
+                                T* dst = u.data() + pp * oc_pad * (size_t)ic;
+                                const size_t idx = packed
+                                                       ? ((size_t)(o / kblock) * (size_t)ic * kblock +
+                                                          (size_t)i * kblock + (size_t)(o % kblock))
+                                                       : ((size_t)o * ic + (size_t)i);
+                                dst[idx] = E::write(z[q]);
+                            }
+                        }
+                    }
+                });
+            }
+            max_v = std::max(max_v, planes * (size_t)ic * 64);
+            max_m = std::max(max_m, planes * (size_t)oc * 64);
+            max_oc = std::max(max_oc, (size_t)oc);
+            ncand++;
+        }
+        if (ncand == 0) {
+            wino6_on_ = false;
+            return;
+        }
+        w6v_.assign(max_v, T{});
+        w6m_.assign(max_m, T{});
+        w6zero_.assign(max_oc, T{});
+        if (getenv("YOLO_INFO"))
+            fprintf(stderr, "winograd6: %d eligible convs, scratch %.1f MB\n", ncand,
+                    (double)(max_v + max_m) * sizeof(T) / 1048576.0);
+    }
+
+    void do_conv_winograd6(Model& m, const Node& nd, const TensorDesc& in, const TensorDesc& od) {
+        const ConvAttrs a = nd.conv;
+        const T* X = act(nd.in[0]);
+        const T* B = weight(nd.in[2]);
+        const T* U = w6u_.at(nd.in[1]).data();
+        const WriteTarget wt = conv_write_target(m, nd, hints_);
+        T* Y = act(wt.tid) + wt.elem_off;
+        const int IC = in.c, OC = od.c;
+        const int th = (od.h + 5) / 6, tw = (od.w + 5) / 6;
+        const int ntiles = th * tw;
+        const int NB = (ntiles + 63) / 64;
+        const int kblock = std::is_same_v<T, uint16_t> ? 8 : 4;
+        const size_t oc_pad = kernels_->w_packed ? (size_t)((OC + kblock - 1) / kblock) * kblock : (size_t)OC;
+        const size_t wplane = oc_pad * (size_t)IC;
+        const size_t vplane = (size_t)IC * 64;
+        const size_t mplane = (size_t)OC * 64;
+        T* V = w6v_.data();
+        T* M = w6m_.data();
+        for (int b = 0; b < NB; b++) {
+            const int t0 = b * 64;
+            const int mtiles = std::min(64, ntiles - t0);
+            int tya[64], txa[64];
+            for (int j = 0; j < mtiles; j++) {
+                const int t = t0 + j;
+                const int ty = t / tw;
+                tya[j] = ty;
+                txa[j] = t - ty * tw;
+            }
+            // phase 1: input transform, parallel over input channels
+#if YOLO_CPU_NEON
+            auto load4 = [](const T* p) -> float32x4_t {
+                if constexpr (std::is_same_v<T, float>) {
+                    return vld1q_f32(p);
+                } else {
+                    return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(p)));
+                }
+            };
+            auto store4 = [](T* p, float32x4_t v) {
+                if constexpr (std::is_same_v<T, float>) {
+                    vst1q_f32(p, v);
+                } else {
+                    vst1_u16(p, vreinterpret_u16_f16(vcvt_f16_f32(v)));
+                }
+            };
+            if constexpr (std::is_same_v<T, uint16_t>) {
+                par(IC, [&](int ic) {
+                    const T* src = X + (size_t)ic * in.h * in.w;
+                    for (int j0 = 0; j0 < mtiles; j0 += 8) {
+                        const int n = std::min(8, mtiles - j0);
+                        uint16_t g[8][8][8];
+                        for (int l = 0; l < 8; l++) {
+                            if (l >= n) {
+                                for (int r = 0; r < 8; r++)
+                                    for (int c = 0; c < 8; c++) g[r][c][l] = 0;
+                                continue;
+                            }
+                            const int j = j0 + l;
+                            const int iy0 = tya[j] * 6 - a.ph, ix0 = txa[j] * 6 - a.pw;
+                            if (iy0 >= 0 && iy0 + 7 < in.h && ix0 >= 0 && ix0 + 7 < in.w) {
+                                for (int r = 0; r < 8; r++) {
+                                    const T* row = src + (size_t)(iy0 + r) * in.w + ix0;
+                                    for (int c = 0; c < 8; c++) g[r][c][l] = row[c];
+                                }
+                            } else {
+                                for (int r = 0; r < 8; r++) {
+                                    const int iy = iy0 + r;
+                                    const bool rok = (iy >= 0 && iy < in.h);
+                                    const T* row = rok ? src + (size_t)iy * in.w : nullptr;
+                                    for (int c = 0; c < 8; c++) {
+                                        const int ix = ix0 + c;
+                                        g[r][c][l] = (rok && ix >= 0 && ix < in.w) ? row[ix] : (uint16_t)0;
+                                    }
+                                }
+                            }
+                        }
+                        float16x8_t d[8][8], tmp[8][8], z[8];
+                        for (int r = 0; r < 8; r++)
+                            for (int c = 0; c < 8; c++) d[r][c] = vreinterpretq_f16_u16(vld1q_u16(g[r][c]));
+                        for (int c = 0; c < 8; c++) {
+                            float16x8_t col[8], out[8];
+                            for (int r = 0; r < 8; r++) col[r] = d[r][c];
+                            wino6_input1d8h(col, out);
+                            for (int r = 0; r < 8; r++) tmp[r][c] = out[r];
+                        }
+                        for (int p = 0; p < 8; p++) {
+                            wino6_input1d8h(tmp[p], z);
+                            for (int q = 0; q < 8; q++) {
+                                T* dst = V + (size_t)(p * 8 + q) * vplane + (size_t)ic * 64 + j0;
+                                vst1q_u16(dst, vreinterpretq_u16_f16(z[q]));
+                            }
+                        }
+                    }
+                });
+            } else {
+            par(IC, [&](int ic) {
+                const T* src = X + (size_t)ic * in.h * in.w;
+                for (int j0 = 0; j0 < mtiles; j0 += 4) {
+                    const int n = std::min(4, mtiles - j0);
+                    float g[8][8][4];
+                    for (int l = 0; l < 4; l++) {
+                        if (l >= n) {
+                            for (int r = 0; r < 8; r++)
+                                for (int c = 0; c < 8; c++) g[r][c][l] = 0.f;
+                            continue;
+                        }
+                        const int j = j0 + l;
+                        const int iy0 = tya[j] * 6 - a.ph, ix0 = txa[j] * 6 - a.pw;
+                        if (iy0 >= 0 && iy0 + 7 < in.h && ix0 >= 0 && ix0 + 7 < in.w) {
+                            for (int r = 0; r < 8; r++) {
+                                const T* row = src + (size_t)(iy0 + r) * in.w + ix0;
+                                for (int c = 0; c < 8; c++) g[r][c][l] = E::read(row[c]);
+                            }
+                        } else {
+                            for (int r = 0; r < 8; r++) {
+                                const int iy = iy0 + r;
+                                const bool rok = (iy >= 0 && iy < in.h);
+                                const T* row = rok ? src + (size_t)iy * in.w : nullptr;
+                                for (int c = 0; c < 8; c++) {
+                                    const int ix = ix0 + c;
+                                    g[r][c][l] = (rok && ix >= 0 && ix < in.w) ? E::read(row[ix]) : 0.f;
+                                }
+                            }
+                        }
+                    }
+                    float32x4_t d[8][8], tmp[8][8], z[8];
+                    for (int r = 0; r < 8; r++)
+                        for (int c = 0; c < 8; c++) d[r][c] = vld1q_f32(g[r][c]);
+                    for (int c = 0; c < 8; c++) {
+                        float32x4_t col[8], out[8];
+                        for (int r = 0; r < 8; r++) col[r] = d[r][c];
+                        wino6_input1d4(col, out);
+                        for (int r = 0; r < 8; r++) tmp[r][c] = out[r];
+                    }
+                    for (int p = 0; p < 8; p++) {
+                        wino6_input1d4(tmp[p], z);
+                        for (int q = 0; q < 8; q++) {
+                            T* dst = V + (size_t)(p * 8 + q) * vplane + (size_t)ic * 64 + j0;
+                            store4(dst, z[q]);
+                        }
+                    }
+                }
+            });
+            }
+#else
+            par(IC, [&](int ic) {
+                const T* src = X + (size_t)ic * in.h * in.w;
+                for (int j = 0; j < mtiles; j++) {
+                    const int t = t0 + j;
+                    const int ty = t / tw, tx = t - ty * tw;
+                    const int iy0 = ty * 6 - a.ph, ix0 = tx * 6 - a.pw;
+                    float d[8][8], tmp[8][8], v[8][8];
+                    for (int r = 0; r < 8; r++) {
+                        const int iy = iy0 + r;
+                        const bool rok = (iy >= 0 && iy < in.h);
+                        const T* row = src + (size_t)iy * in.w;
+                        for (int c = 0; c < 8; c++) {
+                            const int ix = ix0 + c;
+                            d[r][c] = (rok && ix >= 0 && ix < in.w) ? E::read(row[ix]) : 0.f;
+                        }
+                    }
+                    for (int c = 0; c < 8; c++) {
+                        float col[8], z[8];
+                        for (int r = 0; r < 8; r++) col[r] = d[r][c];
+                        wino6_input1d(col, z);
+                        for (int r = 0; r < 8; r++) tmp[r][c] = z[r];
+                    }
+                    for (int r = 0; r < 8; r++) {
+                        wino6_input1d(tmp[r], v[r]);
+                    }
+                    for (int p = 0; p < 64; p++)
+                        V[p * vplane + (size_t)ic * 64 + j] = E::write(v[p / 8][p % 8]);
+                }
+            });
+#endif
+            // phase 2: 64 pointwise GEMMs
+            par(64, [&](int p) {
+                kernels_->gemm(U + (size_t)p * wplane, V + (size_t)p * vplane, M + (size_t)p * mplane, OC, 64,
+                               IC, w6zero_.data(), 0, mtiles, 0, 64);
+            });
+            // phase 3: inverse transform, bias and activation
+#if YOLO_CPU_NEON
+            if constexpr (std::is_same_v<T, uint16_t>) {
+                par(OC, [&](int oc) {
+                    const float bc = E::read(B[oc]);
+                    T* dst = Y + (size_t)oc * od.h * od.w;
+                    const float32x4_t vb = vdupq_n_f32(bc);
+                    for (int j0 = 0; j0 < mtiles; j0 += 8) {
+                        const int n = std::min(8, mtiles - j0);
+                        float16x8_t mm[8][8], tmp[6][8], yy[6][6];
+                        for (int p = 0; p < 64; p++) {
+                            const T* mp = M + (size_t)p * mplane + (size_t)oc * 64 + j0;
+                            mm[p / 8][p % 8] = vreinterpretq_f16_u16(vld1q_u16(mp));
+                        }
+                        for (int c = 0; c < 8; c++) {
+                            float16x8_t col[8], z[6];
+                            for (int r = 0; r < 8; r++) col[r] = mm[r][c];
+                            wino6_output1d8h(col, z);
+                            for (int r = 0; r < 6; r++) tmp[r][c] = z[r];
+                        }
+                        for (int r = 0; r < 6; r++) wino6_output1d8h(tmp[r], yy[r]);
+                        uint16_t out[6][6][8];
+                        for (int ry = 0; ry < 6; ry++) {
+                            for (int rx = 0; rx < 6; rx++) {
+                                float32x4_t lo = vaddq_f32(vcvt_f32_f16(vget_low_f16(yy[ry][rx])), vb);
+                                float32x4_t hi = vaddq_f32(vcvt_f32_f16(vget_high_f16(yy[ry][rx])), vb);
+                                if (a.act == 1) {
+                                    lo = neon_silu128(lo);
+                                    hi = neon_silu128(hi);
+                                }
+                                vst1q_u16(out[ry][rx],
+                                          vreinterpretq_u16_f16(vcombine_f16(vcvt_f16_f32(lo), vcvt_f16_f32(hi))));
+                            }
+                        }
+                        for (int l = 0; l < n; l++) {
+                            const int j = j0 + l;
+                            const int oy0 = tya[j] * 6, ox0 = txa[j] * 6;
+                            for (int ry = 0; ry < 6; ry++) {
+                                const int oy = oy0 + ry;
+                                if (oy >= od.h) break;
+                                for (int rx = 0; rx < 6; rx++) {
+                                    const int ox = ox0 + rx;
+                                    if (ox >= od.w) break;
+                                    dst[(size_t)oy * od.w + ox] = out[ry][rx][l];
+                                }
+                            }
+                        }
+                    }
+                });
+            } else {
+            par(OC, [&](int oc) {
+                const float bc = E::read(B[oc]);
+                T* dst = Y + (size_t)oc * od.h * od.w;
+                const float32x4_t vb = vdupq_n_f32(bc);
+                for (int j0 = 0; j0 < mtiles; j0 += 4) {
+                    const int n = std::min(4, mtiles - j0);
+                    float32x4_t mm[8][8], tmp[6][8], yy[6][6];
+                    for (int p = 0; p < 64; p++) {
+                        const T* mp = M + (size_t)p * mplane + (size_t)oc * 64 + j0;
+                        mm[p / 8][p % 8] = load4(mp);
+                    }
+                    for (int c = 0; c < 8; c++) {
+                        float32x4_t col[8], z[6];
+                        for (int r = 0; r < 8; r++) col[r] = mm[r][c];
+                        wino6_output1d4(col, z);
+                        for (int r = 0; r < 6; r++) tmp[r][c] = z[r];
+                    }
+                    for (int r = 0; r < 6; r++) wino6_output1d4(tmp[r], yy[r]);
+                    float out[6][6][4];
+                    for (int ry = 0; ry < 6; ry++) {
+                        for (int rx = 0; rx < 6; rx++) {
+                            float32x4_t v = vaddq_f32(yy[ry][rx], vb);
+                            if (a.act == 1) v = neon_silu128(v);
+                            vst1q_f32(out[ry][rx], v);
+                        }
+                    }
+                    for (int l = 0; l < n; l++) {
+                        const int j = j0 + l;
+                        const int oy0 = tya[j] * 6, ox0 = txa[j] * 6;
+                        for (int ry = 0; ry < 6; ry++) {
+                            const int oy = oy0 + ry;
+                            if (oy >= od.h) break;
+                            for (int rx = 0; rx < 6; rx++) {
+                                const int ox = ox0 + rx;
+                                if (ox >= od.w) break;
+                                dst[(size_t)oy * od.w + ox] = E::write(out[ry][rx][l]);
+                            }
+                        }
+                    }
+                }
+            });
+            }
+#else
+            par(OC, [&](int oc) {
+                const float bc = E::read(B[oc]);
+                const T* mp = M + (size_t)oc * 64;
+                T* dst = Y + (size_t)oc * od.h * od.w;
+                for (int j = 0; j < mtiles; j++) {
+                    const int t = t0 + j;
+                    const int ty = t / tw, tx = t - ty * tw;
+                    float mm[8][8], tmp[6][8], y[6][6];
+                    for (int p = 0; p < 64; p++)
+                        mm[p / 8][p % 8] = E::read(mp[(size_t)p * mplane + oc * 0 + j]);
+                    // (M layout is [p][oc][tile]; the oc row offset was already applied above)
+                    for (int c = 0; c < 8; c++) {
+                        float col[8], z[6];
+                        for (int r = 0; r < 8; r++) col[r] = mm[r][c];
+                        wino6_output1d(col, z);
+                        for (int r = 0; r < 6; r++) tmp[r][c] = z[r];
+                    }
+                    for (int r = 0; r < 6; r++) wino6_output1d(tmp[r], y[r]);
+                    const int oy0 = ty * 6, ox0 = tx * 6;
+                    for (int ry = 0; ry < 6; ry++) {
+                        const int oy = oy0 + ry;
+                        if (oy >= od.h) break;
+                        for (int rx = 0; rx < 6; rx++) {
+                            const int ox = ox0 + rx;
+                            if (ox >= od.w) break;
+                            float val = y[ry][rx] + bc;
+                            if (a.act == 1) val = val / (1.f + std::exp(-val));
+                            dst[(size_t)oy * od.w + ox] = E::write(val);
+                        }
+                    }
+                }
+            });
+#endif
+        }
     }
 
     // ---- Winograd F(2x3) -------------------------------------------------
@@ -728,6 +1268,14 @@ private:
         const WriteTarget wt = conv_write_target(m, nd, hints_);  // Concat sink or own tensor
         T* Y = act(wt.tid) + wt.elem_off;
 
+        // Winograd F(6x6,3x3) for high-resolution 3x3 stride-1 layers.
+        if (!w6u_.empty() && w6u_.count(nd.in[1])) {
+            const int ntiles6 = ((od.h + 5) / 6) * ((od.w + 5) / 6);
+            if (wino6_ok(a, in, od) && ntiles6 >= 4) {
+                do_conv_winograd6(m, nd, in, od);
+                return;
+            }
+        }
         // Winograd F(2x3) for the 3x3 stride-1 group (62% of conv time on yolov8n)
         if (wu_.count(nd.in[1])) {
             const int ntiles = ((od.h + 1) / 2) * ((od.w + 1) / 2);
@@ -743,6 +1291,101 @@ private:
             const int C = od.c;
             const int nch = std::max(1, std::min(pool_->size(), C));
             const int per = (C + nch - 1) / nch;
+#if YOLO_CPU_NEON
+            // ncnn has dedicated convdw3x3s1 kernels; here the same idea is applied along the
+            // output row: one 8-pixel (fp16) or 4-pixel (fp32) NEON vector per channel, with
+            // the 3x3 taps read as left/center/right shifted vectors.  This turns the
+            // depthwise convolutions in YOLO26's Detect heads from ~30 ms into sub-ms work.
+            const bool dw3 = a.kh == 3 && a.kw == 3 && a.sh == 1 && a.sw == 1 && a.dh == 1 && a.dw == 1 &&
+                             a.ph == 1 && a.pw == 1 && od.h == in.h && od.w == in.w;
+            if (dw3) {
+                par(nch, [&](int q) {
+                    const int c0 = q * per;
+                    const int c1 = std::min(C, c0 + per);
+                    const int IH = in.h, IW = in.w, OH = od.h, OW = od.w;
+                    for (int c = c0; c < c1; c++) {
+                        const T* src = X + (size_t)c * IH * IW;
+                        const T* wp = W + (size_t)c * 9;
+                        T* dst = Y + (size_t)c * M;
+                        const float bc = E::read(B[c]);
+                        auto one = [&](int oy, int ox, T* rowout) {
+                            float s = bc;
+                            for (int ky = 0; ky < 3; ky++) {
+                                const int iy = oy - 1 + ky;
+                                if (iy < 0 || iy >= IH) continue;
+                                const T* row = src + (size_t)iy * IW;
+                                for (int kx = 0; kx < 3; kx++) {
+                                    const int ix = ox - 1 + kx;
+                                    if (ix >= 0 && ix < IW)
+                                        s += E::read(row[ix]) * E::read(wp[ky * 3 + kx]);
+                                }
+                            }
+                            if (a.act == 1) s = s / (1.f + std::exp(-s));
+                            rowout[ox] = E::write(s);
+                        };
+                        float wf[9];
+                        for (int i = 0; i < 9; i++) wf[i] = E::read(wp[i]);
+                        if constexpr (std::is_same_v<T, uint16_t>) {
+                            for (int oy = 0; oy < OH; oy++) {
+                                T* rowout = dst + (size_t)oy * OW;
+                                const T* rows[3] = {oy > 0 ? src + (size_t)(oy - 1) * IW : nullptr,
+                                                    src + (size_t)oy * IW,
+                                                    oy + 1 < IH ? src + (size_t)(oy + 1) * IW : nullptr};
+                                one(oy, 0, rowout);
+                                int x = 1;
+                                for (; x + 14 < IW; x += 8) {
+                                    float32x4_t acc0 = vdupq_n_f32(bc), acc1 = vdupq_n_f32(bc);
+                                    for (int ky = 0; ky < 3; ky++) {
+                                        if (!rows[ky]) continue;
+                                        const uint16_t* rp = reinterpret_cast<const uint16_t*>(rows[ky]);
+                                        const float16x8_t a = vreinterpretq_f16_u16(vld1q_u16(rp + x - 1));
+                                        const float16x8_t b = vreinterpretq_f16_u16(vld1q_u16(rp + x + 7));
+                                        const float16x8_t taps[3] = {a, vextq_f16(a, b, 1), vextq_f16(a, b, 2)};
+                                        for (int kx = 0; kx < 3; kx++) {
+                                            const float32x4_t kw = vdupq_n_f32(wf[ky * 3 + kx]);
+                                            acc0 = vfmaq_f32(acc0, vcvt_f32_f16(vget_low_f16(taps[kx])), kw);
+                                            acc1 = vfmaq_f32(acc1, vcvt_f32_f16(vget_high_f16(taps[kx])), kw);
+                                        }
+                                    }
+                                    if (a.act == 1) {
+                                        acc0 = neon_silu128(acc0);
+                                        acc1 = neon_silu128(acc1);
+                                    }
+                                    vst1q_u16(reinterpret_cast<uint16_t*>(rowout + x),
+                                              vreinterpretq_u16_f16(vcombine_f16(vcvt_f16_f32(acc0), vcvt_f16_f32(acc1))));
+                                }
+                                for (; x < OW; x++) one(oy, x, rowout);
+                            }
+                        } else {
+                            for (int oy = 0; oy < OH; oy++) {
+                                T* rowout = dst + (size_t)oy * OW;
+                                const T* rows[3] = {oy > 0 ? src + (size_t)(oy - 1) * IW : nullptr,
+                                                    src + (size_t)oy * IW,
+                                                    oy + 1 < IH ? src + (size_t)(oy + 1) * IW : nullptr};
+                                one(oy, 0, rowout);
+                                int x = 1;
+                                for (; x + 6 < IW; x += 4) {
+                                    float32x4_t acc = vdupq_n_f32(bc);
+                                    for (int ky = 0; ky < 3; ky++) {
+                                        if (!rows[ky]) continue;
+                                        const float* rp = rows[ky];
+                                        const float32x4_t a = vld1q_f32(rp + x - 1);
+                                        const float32x4_t b = vld1q_f32(rp + x + 3);
+                                        acc = vfmaq_f32(acc, a, vdupq_n_f32(wf[ky * 3 + 0]));
+                                        acc = vfmaq_f32(acc, vextq_f32(a, b, 1), vdupq_n_f32(wf[ky * 3 + 1]));
+                                        acc = vfmaq_f32(acc, vextq_f32(a, b, 2), vdupq_n_f32(wf[ky * 3 + 2]));
+                                    }
+                                    if (a.act == 1) acc = neon_silu128(acc);
+                                    vst1q_f32(rowout + x, acc);
+                                }
+                                for (; x < OW; x++) one(oy, x, rowout);
+                            }
+                        }
+                    }
+                });
+                return;
+            }
+#endif
             par(nch, [&](int q) {
                 const int c0 = q * per;
                 const int c1 = std::min(C, c0 + per);
@@ -831,7 +1474,10 @@ private:
             // into a few ~40-float memcpys and the call overhead eats the win. Flagged off.
             static const bool s2_on = [] {
                 const char* v = getenv("YOLO_S2XP");
-                return v && *v && *v != '0';
+                if (v && *v) return *v != '0';
+                // The fp16 implicit GEMM is compute-bound enough that the extra phase-build
+                // pass pays for itself (measured ~5% on yolov8n); fp32 is not.
+                return std::is_same_v<T, uint16_t>;
             }();
             // Measured 29.3 vs 22.5 ms for the implicit-GEMM feed (local benchmark): building the
             // deinterleaved buffer is a full extra pass over the input (~24 MB) and the implicit
@@ -1599,16 +2245,22 @@ private:
 
     bool xp_valid = false;
     bool wino_on_ = false;
+    bool wino6_on_ = false;
+    int wino6_maxc_ = 128;
+    int wino6_min_tiles_ = 4;
+    int wino6_min_ch_ = 16;
     std::map<int, std::vector<T>> wu_;  // weight tensor id -> transformed U (16 planes)
+    std::map<int, std::vector<T>> w6u_; // weight tensor id -> transformed U (64 planes)
     std::vector<T> wv_, wm_, wzero_;    // Winograd scratch: V tiles, M planes, zero bias
+    std::vector<T> w6v_, w6m_, w6zero_; // Winograd F(6,3) scratch
     std::vector<Timing> timings_;
 };
 
 static int default_cpu_threads() {
 #if defined(__linux__)
-    const int logical = (int)std::thread::hardware_concurrency();
+    const int logical_linux = (int)std::thread::hardware_concurrency();
     std::set<std::string> cores;
-    for (int i = 0; i < logical; i++) {
+    for (int i = 0; i < logical_linux; i++) {
         char pkg[256], core[256];
         std::snprintf(pkg, sizeof(pkg), "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", i);
         std::snprintf(core, sizeof(core), "/sys/devices/system/cpu/cpu%d/topology/core_id", i);

@@ -689,13 +689,13 @@ static void conv_gemm_f32_packed(const float* __restrict w, const float* __restr
 
 const CpuKernels& kernels_neon() {
     static const CpuKernels k{"neon", gemm_f32_packed, silu_impl<F32Ops>, conv_gemm_f32_packed, nullptr, nullptr,
-                              false, matmul_block_f32, true};
+                              nullptr, nullptr, false, matmul_block_f32, true};
     return k;
 }
 
 const CpuKernels16& kernels_neon_f16() {
     static const CpuKernels16 k{"neon-f16", gemm_impl<F16Ops>, silu_impl<F16Ops>, conv_impl<F16Ops>, nullptr,
-                                nullptr, false, matmul_block_f16, false};
+                                nullptr, nullptr, nullptr, false, matmul_block_f16, false};
     return k;
 }
 
