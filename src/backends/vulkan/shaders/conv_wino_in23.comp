@@ -1,0 +1,77 @@
+// conv_wino_in23.comp - Winograd F(2,3) input transform for 3x3 stride-1 pad-1 convolutions.
+//
+// Input  X: fp16 NCHW [C][H][W]
+// Output V: fp32 [16][C][T] with T = ceil(H/2)*ceil(W/2) tiles.
+// Arithmetic is fp32 and V stays fp32, matching the F(4,3) accuracy policy.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "fp16_rne.glsl"
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform PC { int v[32]; } pc;
+layout(binding = 0, std430) readonly buffer SX { float16_t x[]; };
+layout(binding = 1, std430) writeonly buffer SV { float v[]; };
+
+#define P_T   pc.v[0]
+#define P_IH  pc.v[1]
+#define P_IW  pc.v[2]
+#define P_TX  pc.v[3]
+#define P_IC  pc.v[4]
+#define P_XOFF pc.v[5]
+#define P_HW  pc.v[6]
+#define P_TP  pc.v[7]
+
+// B^T for F(2,3): [[1,0,-1,0],[0,1,1,0],[0,-1,1,0],[0,1,0,-1]].
+void bt4(float a0, float a1, float a2, float a3, out float o[4]) {
+    o[0] = a0 - a2;
+    o[1] = a1 + a2;
+    o[2] = a2 - a1;
+    o[3] = a1 - a3;
+}
+
+void main() {
+    const int T = P_T;
+    const int e = int(gl_GlobalInvocationID.x);
+    if (e >= P_IC * T) return;
+    const int c = e / T;
+    const int t = e - c * T;
+
+    const int ty = t / P_TX;
+    const int tx = t - ty * P_TX;
+    const int x0 = tx * 2 - 1;
+    const int y0 = ty * 2 - 1;
+    const int rowbase = P_XOFF + c * P_HW;
+
+    float d[4][4];
+    for (int r = 0; r < 4; r++) {
+        const int iy = y0 + r;
+        const bool ry = (iy >= 0 && iy < P_IH);
+        const int base = rowbase + iy * P_IW;
+        for (int k = 0; k < 4; k++) {
+            const int ix = x0 + k;
+            d[r][k] = (ry && ix >= 0 && ix < P_IW) ? float(x[base + ix]) : 0.0;
+        }
+    }
+
+    // tmp = B^T * d
+    float tmp[4][4];
+    for (int j = 0; j < 4; j++) {
+        float o[4];
+        bt4(d[0][j], d[1][j], d[2][j], d[3][j], o);
+        for (int i = 0; i < 4; i++) tmp[i][j] = o[i];
+    }
+
+    // out = tmp * B (B^T applied across each row)
+    const int voff = c * P_TP + t;
+    const int pstep = P_IC * P_TP;
+    for (int i = 0; i < 4; i++) {
+        float o[4];
+        bt4(tmp[i][0], tmp[i][1], tmp[i][2], tmp[i][3], o);
+        for (int j = 0; j < 4; j++)
+            v[(i * 4 + j) * pstep + voff] = o[j];
+    }
+}

@@ -121,7 +121,7 @@ void VkBackend::lower_conv(const Node& nd, int ni) {
     const bool is1x1 = !cat_in && a.kh == 1 && a.kw == 1 && a.sh == 1 && a.sw == 1 &&
                      a.ph == 0 && a.pw == 0 && (M % 4 == 0);
 
-    // Winograd F(4,3): input transform, 36-plane GEMM, inverse transform + bias/SiLU/residual.
+    // Winograd F(4,3)/F(2,3): input transform, pointwise GEMM, inverse transform + epilogue.
     // Only for fp16 storage with fp32 accumulation; cat alias inputs and legacy packed-fp16
     // accumulation keep the existing paths.
     if (ni >= 0 && (size_t)ni < wino_info_.size() && wino_info_[ni].t > 0 && !cat_in && !f16_acc && !cm_node) {
@@ -130,7 +130,9 @@ void VkBackend::lower_conv(const Node& nd, int ni) {
         const int TP = wi.cm ? wi.tp : T;
         const int BN = wi.oc <= 32 ? 32 : 64;
         {
-            Cmd& c = new_cmd(wi.cm ? S_CONV_WINO_IN16 : S_CONV_WINO_IN, nd.name + ".wino_in");
+            Cmd& c = new_cmd(wi.cm ? S_CONV_WINO_IN16
+                                   : (wi.f23 ? S_CONV_WINO_IN23 : S_CONV_WINO_IN),
+                             nd.name + ".wino_in");
             c.gx = (uint32_t)(((int64_t)in.c * T + 63) / 64);
             c.gy = 1;
             c.push[0] = T;
@@ -149,7 +151,7 @@ void VkBackend::lower_conv(const Node& nd, int ni) {
                              nd.name + ".wino_cm");
             c.gx = (uint32_t)(TP / cm);
             c.gy = (uint32_t)(wi.oc / cm);
-            c.gz = 36;
+            c.gz = (uint32_t)wi.p;
             c.push[0] = in.c;
             c.push[1] = wi.oc;
             c.push[2] = TP;
@@ -162,14 +164,14 @@ void VkBackend::lower_conv(const Node& nd, int ni) {
             const int BM = small_m ? 32 : 64;
             c.gx = (uint32_t)((T + BM - 1) / BM);
             c.gy = (uint32_t)((wi.oc + BN - 1) / BN);
-            c.gz = 36;
+            c.gz = (uint32_t)wi.p;
             c.push[0] = T;
             c.push[1] = in.c;
             c.push[2] = wi.oc;
             write_ds(c.ds, {wino_v_, wino_w_[ni], wino_m_}, 2);
         }
         {
-            Cmd& c = new_cmd(S_CONV_WINO_OUT, nd.name + ".wino_out");
+            Cmd& c = new_cmd(wi.f23 ? S_CONV_WINO_OUT23 : S_CONV_WINO_OUT, nd.name + ".wino_out");
             c.gx = (uint32_t)(((int64_t)wi.oc * T + 63) / 64);
             c.gy = 1;
             c.push[0] = od.h;

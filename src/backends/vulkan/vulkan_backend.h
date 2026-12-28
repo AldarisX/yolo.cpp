@@ -164,16 +164,18 @@ private:
     std::map<int, VkPipeline> pipes_;
     std::map<int, VkBuffer> wt_, kof_;
     struct WinoInfo {
-        int t = 0;   // tiles = ceil(OH/4) * ceil(OW/4); 0 means this node is not Winograd
+        int t = 0;   // tiles = ceil(OH/k) * ceil(OW/k), k=2 for F(2,3), k=4 for F(4,3)
         int tx = 0;  // tiles along x
         int ic = 0, oc = 0;
         bool cm = false;  // cooperative-matrix GEMM variant
         int tp = 0;       // stride of the tile dimension (padded to 16 for CM)
+        bool f23 = false; // use F(2,3) instead of F(4,3)
+        int p = 36;       // transform planes (16 for F(2,3), 36 for F(4,3))
     };
     std::vector<WinoInfo> wino_info_;
     std::map<int, VkBuffer> wino_w_;
     VkBuffer wino_v_ = VK_NULL_HANDLE, wino_m_ = VK_NULL_HANDLE;
-    int wino_mode_ = 1;  // 0 = off, 1 = auto, 2 = force all eligible
+    int wino_mode_ = 1;  // 0 = off, 1 = auto (F(2,3) small / F(4,3) large), 2 = force F(4,3), 3 = force F(2,3)
     int wino_min_ic_ = 16, wino_min_oc_ = 16, wino_min_t_ = 16;
     std::map<std::string, std::string> simt_node_tiles_;
     std::vector<Cmd> cmds_;

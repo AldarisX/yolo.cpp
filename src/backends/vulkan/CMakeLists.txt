@@ -689,6 +689,7 @@ if(YOLO_HAS_VULKAN)
   endforeach()
   # Winograd F(4,3): input transform, batched plane GEMM (BN=64 and narrow BN=32), output
   # transform. All are fp16-storage kernels with fp32 arithmetic inside the transforms/GEMM.
+  # F(2,3) reuses the same fp32 GEMM with P=16 and has its own input/output transforms.
   foreach(spec IN ITEMS "in;conv_wino_in.comp;" "gemm64;conv_wino_gemm.comp;-DWINO_BN=64"
                          "gemm32;conv_wino_gemm.comp;-DWINO_BN=32" "out;conv_wino_out.comp;")
     list(GET spec 0 tag)
@@ -705,6 +706,20 @@ if(YOLO_HAS_VULKAN)
       COMMAND ${cmd}
       DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/${src}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc conv_wino_${tag} (F(4,3), fp16 storage)"
+      VERBATIM)
+    list(APPEND YOLO_SPV_FILES "${spv}")
+  endforeach()
+  # Winograd F(2,3) transforms: 4x4 input tile -> 2x2 output tile, 16 pointwise planes.
+  foreach(spec IN ITEMS "in23;conv_wino_in23.comp;" "out23;conv_wino_out23.comp;")
+    list(GET spec 0 tag)
+    list(GET spec 1 src)
+    set(spv "${YOLO_SPV_DIR}/conv_wino_${tag}_f16.spv")
+    add_custom_command(
+      OUTPUT "${spv}"
+      COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O
+              -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/${src}"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/${src}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
+      COMMENT "glslc conv_wino_${tag} (F(2,3), fp16 storage)"
       VERBATIM)
     list(APPEND YOLO_SPV_FILES "${spv}")
   endforeach()

@@ -17,6 +17,8 @@ Blob shader_blob(ShId id, bool f16) {
             return Blob{spv::conv_wino_in_f16, spv::conv_wino_in_f16_size};
         case S_CONV_WINO_IN16:
             return Blob{spv::conv_wino_in16_f16, spv::conv_wino_in16_f16_size};
+        case S_CONV_WINO_IN23:
+            return Blob{spv::conv_wino_in23_f16, spv::conv_wino_in23_f16_size};
         case S_CONV_WINO_GEMM64:
             return Blob{spv::conv_wino_gemm64_f16, spv::conv_wino_gemm64_f16_size};
         case S_CONV_WINO_GEMM32:
@@ -31,6 +33,8 @@ Blob shader_blob(ShId id, bool f16) {
             return Blob{spv::conv_wino_gemm_cm_16x16x16_f16, spv::conv_wino_gemm_cm_16x16x16_f16_size};
         case S_CONV_WINO_OUT:
             return Blob{spv::conv_wino_out_f16, spv::conv_wino_out_f16_size};
+        case S_CONV_WINO_OUT23:
+            return Blob{spv::conv_wino_out23_f16, spv::conv_wino_out23_f16_size};
         case S_CONV_SIMT:
             return f16 ? Blob{spv::conv_gemm_simt_f16, spv::conv_gemm_simt_f16_size}
                        : Blob{spv::conv_gemm_simt_f32, spv::conv_gemm_simt_f32_size};
@@ -365,6 +369,7 @@ const char* shader_name(ShId id) {
         case S_CONV_PATCH_S2_C16_T256_VEC_F16: return "conv_gemm_patch_s2_c16_t256_vec_f16";
         case S_CONV_WINO_IN: return "conv_wino_in";
         case S_CONV_WINO_IN16: return "conv_wino_in16";
+        case S_CONV_WINO_IN23: return "conv_wino_in23";
         case S_CONV_WINO_GEMM64: return "conv_wino_gemm64";
         case S_CONV_WINO_GEMM32: return "conv_wino_gemm32";
         case S_CONV_WINO_GEMM_M32_N64: return "conv_wino_gemm_m32_n64";
@@ -372,6 +377,7 @@ const char* shader_name(ShId id) {
         case S_CONV_WINO_GEMM_CM8: return "conv_wino_gemm_cm_8x8x16";
         case S_CONV_WINO_GEMM_CM16: return "conv_wino_gemm_cm_16x16x16";
         case S_CONV_WINO_OUT: return "conv_wino_out";
+        case S_CONV_WINO_OUT23: return "conv_wino_out23";
         case S_CONV_SIMT_NOGATHER: return "conv_gemm_simt_nogather";
         case S_CONV_SIMT_NOBSTAGE: return "conv_gemm_simt_nobstage";
         case S_ELEM1: return "elem1";

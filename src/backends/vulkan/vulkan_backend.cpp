@@ -317,7 +317,7 @@ void VkBackend::prepare(Model& m) {
         VkDeviceSize wino_bytes = 0;
         if (!wino_info_.empty() && wino_info_[ni].t > 0) {
             const WinoInfo& wi = wino_info_[ni];
-            wino_bytes = (VkDeviceSize)36 * (VkDeviceSize)wi.ic * (VkDeviceSize)wi.oc * (wi.cm ? 2 : 4);
+            wino_bytes = (VkDeviceSize)wi.p * (VkDeviceSize)wi.ic * (VkDeviceSize)wi.oc * (wi.cm ? 2 : 4);
             wino_w_[ni] = make_buffer(wino_bytes);
         }
         max_single = std::max(max_single, std::max(wbytes, std::max(kbytes, wino_bytes)));

@@ -232,9 +232,10 @@ enum ShId {
     S_MATMUL32_HS,
     S_MATMUL32_TB,
     S_FP16_PROBE,
-    // Winograd F(4,3) 3x3s1 fp16-storage / fp32-accumulation kernels.
+    // Winograd F(4,3)/F(2,3) 3x3s1 fp16-storage / fp32-accumulation kernels.
     S_CONV_WINO_IN,
     S_CONV_WINO_IN16,
+    S_CONV_WINO_IN23,
     S_CONV_WINO_GEMM64,
     S_CONV_WINO_GEMM32,
     S_CONV_WINO_GEMM_M32_N64,
@@ -242,6 +243,7 @@ enum ShId {
     S_CONV_WINO_GEMM_CM8,
     S_CONV_WINO_GEMM_CM16,
     S_CONV_WINO_OUT,
+    S_CONV_WINO_OUT23,
     S_COUNT
 };
 
