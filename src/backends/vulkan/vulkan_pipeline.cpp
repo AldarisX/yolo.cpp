@@ -263,6 +263,8 @@ Blob shader_blob(ShId id, bool f16) {
             return Blob{spv::matmul32_halfshared_f16, spv::matmul32_halfshared_f16_size};
         case S_MATMUL32_TB:
             return Blob{spv::matmul32_tb_f16, spv::matmul32_tb_f16_size};
+        case S_FP16_PROBE:
+            return Blob{spv::fp16_probe_f16, spv::fp16_probe_f16_size};
         default: break;
     }
     fail("vulkan: bad shader id");
@@ -391,6 +393,7 @@ const char* shader_name(ShId id) {
         case S_MATMUL32: return "matmul32";
         case S_MATMUL32_HS: return "matmul32_halfshared";
         case S_MATMUL32_TB: return "matmul32_transposed_b";
+        case S_FP16_PROBE: return "fp16_probe";
         default: return "?";
     }
 }

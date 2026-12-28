@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -27,7 +28,8 @@ void VkBackend::alloc_stage(VkDeviceSize cap) {
     stage_cap_ = align_up(std::max<VkDeviceSize>(cap, 4u << 20), 4096);
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = stage_cap_;
-    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VK_CHECK(vkCreateBuffer(dev_, &bi, nullptr, &stage_));
     VkMemoryRequirements mr{};
@@ -298,13 +300,117 @@ VkBuffer VkBackend::make_buffer(VkDeviceSize bytes, VkDeviceSize* off_out) {
     return buf;
 }
 
+// Add FPRoundingMode RTE decorations to the final half stores of an embedded module.
+// Unlike the global RoundingModeRTE execution mode (which also slows all other fp16
+// conversions on RDNA2), this only asks the hardware for RNE on conversions whose only
+// use is a direct OpStore into the fp16 result buffer.
+static std::vector<uint32_t> add_spirv_fp16_rte_decorations(const Blob& b) {
+    const size_t n = b.n / sizeof(uint32_t);
+    const uint32_t* w = (const uint32_t*)b.p;
+    if (n < 5) return {};
+    std::vector<uint32_t> s(w, w + n);
+    auto has = [](const std::vector<uint32_t>& v, uint32_t x) {
+        return std::find(v.begin(), v.end(), x) != v.end();
+    };
+    std::vector<uint32_t> half_scalar, half_types, stored;
+    std::unordered_map<uint32_t, uint32_t> ptr_storage, id_type;
+    size_t cap_pos = 5, ext_pos = 5, type_pos = 0;
+    for (size_t pos = 5; pos < n;) {
+        const uint32_t first = s[pos];
+        const uint32_t op = first & 0xffffu;
+        const uint32_t len = first >> 16;
+        if (len == 0 || pos + len > n) return {};
+        if (op == 17) {  // OpCapability
+            cap_pos = pos + len;
+            ext_pos = std::max(ext_pos, pos + len);
+        } else if (op == 10) {  // OpExtension
+            ext_pos = std::max(ext_pos, pos + len);
+        } else if (op >= 19 && op <= 39 && type_pos == 0) {  // OpType*
+            type_pos = pos;
+        } else if (op == 22 && len >= 3 && s[pos + 2] == 16) {  // OpTypeFloat 16
+            half_scalar.push_back(s[pos + 1]);
+        } else if (op == 32 && len >= 4) {  // OpTypePointer: result id, storage class, pointee
+            ptr_storage[s[pos + 1]] = s[pos + 2];
+        } else if ((op == 55 || op == 59) && len >= 3) {  // OpFunctionParameter / OpVariable
+            id_type[s[pos + 2]] = s[pos + 1];
+        } else if ((op == 65 || op == 66 || op == 67) && len >= 3) {  // OpAccessChain variants
+            id_type[s[pos + 2]] = s[pos + 1];
+        } else if (op == 62 && len >= 3) {  // OpStore: object is operand 2
+            const auto it = id_type.find(s[pos + 1]);
+            if (it != id_type.end()) {
+                const auto ps = ptr_storage.find(it->second);
+                if (ps != ptr_storage.end() && ps->second == 12u)  // StorageBuffer
+                    stored.push_back(s[pos + 2]);
+            }
+        }
+        pos += len;
+    }
+    half_types = half_scalar;
+    for (size_t pos = 5; pos < n;) {
+        const uint32_t first = s[pos];
+        const uint32_t op = first & 0xffffu;
+        const uint32_t len = first >> 16;
+        if (len == 0 || pos + len > n) return {};
+        if (op == 23 && len >= 4 && has(half_scalar, s[pos + 2]))  // OpTypeVector of half
+            half_types.push_back(s[pos + 1]);
+        pos += len;
+    }
+    std::vector<uint32_t> dec_ids;
+    for (size_t pos = 5; pos < n;) {
+        const uint32_t first = s[pos];
+        const uint32_t op = first & 0xffffu;
+        const uint32_t len = first >> 16;
+        if (len == 0 || pos + len > n) return {};
+        if (op == 115 && len >= 4) {  // OpFConvert
+            const uint32_t ty = s[pos + 1];
+            const uint32_t id = s[pos + 2];
+            if (has(half_types, ty) && has(stored, id)) dec_ids.push_back(id);
+        }
+        pos += len;
+    }
+    if (dec_ids.empty()) return s;
+    std::sort(dec_ids.begin(), dec_ids.end());
+    dec_ids.erase(std::unique(dec_ids.begin(), dec_ids.end()), dec_ids.end());
+    if (type_pos == 0) return {};
+    // Decorations come after debug/annotations and before the type section.
+    std::vector<uint32_t> decs;
+    decs.reserve(dec_ids.size() * 4);
+    for (uint32_t id : dec_ids) {
+        decs.push_back((4u << 16) | 71u);  // OpDecorate
+        decs.push_back(id);
+        decs.push_back(39u);  // FPRoundingMode decoration
+        decs.push_back(0u);   // FPRoundingModeRTE
+    }
+    s.insert(s.begin() + (ptrdiff_t)type_pos, decs.begin(), decs.end());
+    // OpExtension "SPV_KHR_float_controls"
+    const char ext_str[] = "SPV_KHR_float_controls";
+    const size_t ext_words = (sizeof(ext_str) + 3) / 4;
+    std::vector<uint32_t> ext(1 + ext_words, 0);
+    ext[0] = (uint32_t)((1 + ext_words) << 16) | 10u;
+    std::memcpy(&ext[1], ext_str, sizeof(ext_str));
+    s.insert(s.begin() + (ptrdiff_t)ext_pos, ext.begin(), ext.end());
+    // OpCapability RoundingModeRTE
+    const uint32_t cap[] = {(2u << 16) | 17u, 4467u};
+    s.insert(s.begin() + (ptrdiff_t)cap_pos, cap, cap + 2);
+    return s;
+}
+
 VkPipeline VkBackend::pipeline(ShId id) {
     auto it = pipes_.find((int)id);
     if (it != pipes_.end()) return it->second;
     const Blob b = shader_blob(id, fp16_);
+    // Max of half values is already exactly representable, and maxpool_chain reuses
+    // one conversion for both SSBO and shared-memory stores (where the decoration
+    // would be invalid), so these shaders need no RNE decoration.
+    const bool exact_pool = id == S_MAXPOOL_CHAIN_64 || id == S_MAXPOOL_CHAIN_128 ||
+                            id == S_MAXPOOL_CHAIN_256 || id == S_MAXPOOL || id == S_MAXPOOL_VEC4;
+    const bool want_rte = fp16_ && probe_.rte_f16 && !exact_pool;
+    std::vector<uint32_t> patched;
+    if (want_rte) patched = add_spirv_fp16_rte_decorations(b);
+    if (want_rte && patched.empty()) fail("vulkan: failed to add fp16 RTE decorations to shader");
     VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    smi.codeSize = b.n;
-    smi.pCode = (const uint32_t*)b.p;
+    smi.codeSize = patched.empty() ? b.n : patched.size() * sizeof(uint32_t);
+    smi.pCode = patched.empty() ? (const uint32_t*)b.p : patched.data();
     VkShaderModule mod = VK_NULL_HANDLE;
     VK_CHECK(vkCreateShaderModule(dev_, &smi, nullptr, &mod));
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT rss{
@@ -316,6 +422,10 @@ VkPipeline VkBackend::pipeline(ShId id) {
     ci.stage.module = mod;
     ci.stage.pName = "main";
     ci.stage.pNext = required_subgroup_ ? &rss : nullptr;
+    VkBool32 native_rne = (want_rte || fp16_native_rne_) ? VK_TRUE : VK_FALSE;
+    VkSpecializationMapEntry spec_entry{0u, 0u, sizeof(native_rne)};
+    VkSpecializationInfo spec_info{1u, &spec_entry, sizeof(native_rne), &native_rne};
+    ci.stage.pSpecializationInfo = &spec_info;
     ci.layout = playout_;
     VkPipeline p = VK_NULL_HANDLE;
     const VkResult r = vkCreateComputePipelines(dev_, VK_NULL_HANDLE, 1, &ci, nullptr, &p);
@@ -325,6 +435,84 @@ VkPipeline VkBackend::pipeline(ShId id) {
              ") -> " + vk_str(r) + " (" + std::to_string((int)r) + ")");
     pipes_[(int)id] = p;
     return p;
+}
+
+// Run a tiny compute shader once to check whether the device's default float -> half
+// conversion rounds to nearest even. If it does, the fp16 store helpers specialize to a
+// plain conversion (no extra ALU); otherwise they keep the software RNE implementation.
+void VkBackend::probe_fp16_rounding() {
+    fp16_native_rne_ = false;
+    if (!fp16_) return;
+    const uint16_t expected[8] = {0x3c02u, 0xbc02u, 0x3c02u, 0x3c01u,
+                                  0x0001u, 0x7c00u, 0x7c00u, 0xbc02u};
+    if (stage_ == VK_NULL_HANDLE || !stage_map_ || stage_cap_ < 144) return;
+    Cmd* target = nullptr;
+    for (auto& c : cmds_)
+        if (c.ds != VK_NULL_HANDLE) {
+            target = &c;
+            break;
+        }
+    if (!target) return;
+    VkDescriptorSet ds = target->ds;
+    VkBuffer saved[6];
+    for (int i = 0; i < 6; i++) saved[i] = target->ds_bufs[i] ? target->ds_bufs[i] : dummy_;
+    VkDescriptorBufferInfo inf[6]{};
+    for (auto& d : inf) {
+        d.buffer = dummy_;
+        d.offset = 0;
+        d.range = VK_WHOLE_SIZE;
+    }
+    inf[1].buffer = stage_;
+    inf[1].offset = 128;
+    inf[1].range = stage_cap_ - 128;
+    VkWriteDescriptorSet w[6]{};
+    for (int i = 0; i < 6; i++) {
+        w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[i].dstSet = ds;
+        w[i].dstBinding = (uint32_t)i;
+        w[i].descriptorCount = 1;
+        w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w[i].pBufferInfo = &inf[i];
+    }
+    vkUpdateDescriptorSets(dev_, 6, w, 0, nullptr);
+    VkPipeline p = pipeline(S_FP16_PROBE);
+    VK_CHECK(vkResetCommandBuffer(cb_, 0));
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK_CHECK(vkBeginCommandBuffer(cb_, &bi));
+    vkCmdBindPipeline(cb_, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+    vkCmdBindDescriptorSets(cb_, VK_PIPELINE_BIND_POINT_COMPUTE, playout_, 0, 1, &ds, 0, nullptr);
+    vkCmdDispatch(cb_, 8, 1, 1);
+    VK_CHECK(vkEndCommandBuffer(cb_));
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb_;
+    VK_CHECK(vkResetFences(dev_, 1, &fence_));
+    VK_CHECK(vkQueueSubmit(queue_, 1, &si, fence_));
+    VK_CHECK(vkWaitForFences(dev_, 1, &fence_, VK_TRUE, UINT64_MAX));
+    uint16_t out[8] = {};
+    std::memcpy(out, stage_map_ + 128, sizeof(out));
+    bool ok = true;
+    for (int i = 0; i < 8; i++) ok = ok && (out[i] == expected[i]);
+    fp16_native_rne_ = ok;
+    VkDescriptorBufferInfo rinf[6]{};
+    VkWriteDescriptorSet rw[6]{};
+    for (int i = 0; i < 6; i++) {
+        rinf[i].buffer = saved[i];
+        rinf[i].offset = 0;
+        rinf[i].range = VK_WHOLE_SIZE;
+        rw[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        rw[i].dstSet = ds;
+        rw[i].dstBinding = (uint32_t)i;
+        rw[i].descriptorCount = 1;
+        rw[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        rw[i].pBufferInfo = &rinf[i];
+    }
+    vkUpdateDescriptorSets(dev_, 6, rw, 0, nullptr);
+    pipes_.erase((int)S_FP16_PROBE);
+    vkDestroyPipeline(dev_, p, nullptr);
+    if (getenv("YOLO_INFO"))
+        fprintf(stderr, "vk: fp16 native RNE conversion = %s\n", ok ? "yes (native)" : "no (software helper)");
 }
 
 void VkBackend::stage_begin() {
@@ -415,6 +603,8 @@ void VkBackend::write_ds(VkDescriptorSet ds, std::initializer_list<VkBuffer> buf
         inf[i].offset = 0;
         inf[i].range = VK_WHOLE_SIZE;
     }
+    if (cur_cmd_)
+        for (int b = 0; b < 6; b++) cur_cmd_->ds_bufs[b] = inf[b].buffer;
     for (i = 0; i < 6; i++) {
         w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w[i].pNext = nullptr;

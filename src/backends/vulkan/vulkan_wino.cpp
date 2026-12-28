@@ -20,7 +20,8 @@ namespace {
 constexpr int kWinoP = 36;
 
 // G (6x3) from the standard F(4,3) transform pair (points 0, +-1, +-2, +-1/2, infinity).
-constexpr float kSq2 = 1.4142135623730951f;
+// The host weight transform is evaluated in double and rounded once to fp32; the extra
+// precision removes a class-logit near-tie that made AMD pick an adjacent NMS anchor.
 }
 
 void VkBackend::build_wino_plan(Model& m) {
@@ -98,30 +99,31 @@ void VkBackend::upload_wino_weight(const Node& nd, int ni) {
     const int ic = in.c, oc = od.c;
     const std::vector<float>& w = m.tensors[(size_t)nd.in[1]].host;  // [OC][IC][3][3]
     std::vector<float> uf((size_t)kWinoP * (size_t)ic * (size_t)oc, 0.0f);
+    constexpr double sq2d = 1.4142135623730950488;
     for (int o = 0; o < oc; o++) {
         for (int i = 0; i < ic; i++) {
             const float* g = &w[((size_t)o * ic + i) * 9];
-            float t[6][3];
+            double t[6][3];
             for (int c = 0; c < 3; c++) {
-                const float g0 = g[c], g1 = g[3 + c], g2 = g[6 + c];
+                const double g0 = g[c], g1 = g[3 + c], g2 = g[6 + c];
                 t[0][c] = g0;
-                t[1][c] = (-2.0f / 3.0f) * g0 + (-kSq2 / 3.0f) * g1 + (-1.0f / 3.0f) * g2;
-                t[2][c] = (-2.0f / 3.0f) * g0 + (kSq2 / 3.0f) * g1 + (-1.0f / 3.0f) * g2;
-                t[3][c] = (1.0f / 6.0f) * g0 + (kSq2 / 6.0f) * g1 + (1.0f / 3.0f) * g2;
-                t[4][c] = (1.0f / 6.0f) * g0 + (-kSq2 / 6.0f) * g1 + (1.0f / 3.0f) * g2;
+                t[1][c] = (-2.0 / 3.0) * g0 + (-sq2d / 3.0) * g1 + (-1.0 / 3.0) * g2;
+                t[2][c] = (-2.0 / 3.0) * g0 + (sq2d / 3.0) * g1 + (-1.0 / 3.0) * g2;
+                t[3][c] = (1.0 / 6.0) * g0 + (sq2d / 6.0) * g1 + (1.0 / 3.0) * g2;
+                t[4][c] = (1.0 / 6.0) * g0 + (-sq2d / 6.0) * g1 + (1.0 / 3.0) * g2;
                 t[5][c] = g2;
             }
             for (int r = 0; r < 6; r++) {
-                const float t0 = t[r][0], t1 = t[r][1], t2 = t[r][2];
-                float u[6];
+                const double t0 = t[r][0], t1 = t[r][1], t2 = t[r][2];
+                double u[6];
                 u[0] = t0;
-                u[1] = (-2.0f / 3.0f) * t0 + (-kSq2 / 3.0f) * t1 + (-1.0f / 3.0f) * t2;
-                u[2] = (-2.0f / 3.0f) * t0 + (kSq2 / 3.0f) * t1 + (-1.0f / 3.0f) * t2;
-                u[3] = (1.0f / 6.0f) * t0 + (kSq2 / 6.0f) * t1 + (1.0f / 3.0f) * t2;
-                u[4] = (1.0f / 6.0f) * t0 + (-kSq2 / 6.0f) * t1 + (1.0f / 3.0f) * t2;
+                u[1] = (-2.0 / 3.0) * t0 + (-sq2d / 3.0) * t1 + (-1.0 / 3.0) * t2;
+                u[2] = (-2.0 / 3.0) * t0 + (sq2d / 3.0) * t1 + (-1.0 / 3.0) * t2;
+                u[3] = (1.0 / 6.0) * t0 + (sq2d / 6.0) * t1 + (1.0 / 3.0) * t2;
+                u[4] = (1.0 / 6.0) * t0 + (-sq2d / 6.0) * t1 + (1.0 / 3.0) * t2;
                 u[5] = t2;
                 for (int c = 0; c < 6; c++)
-                    uf[((size_t)(r * 6 + c) * ic + i) * oc + o] = u[c];
+                    uf[((size_t)(r * 6 + c) * ic + i) * oc + o] = (float)u[c];
             }
         }
     }

@@ -1,0 +1,17 @@
+// fp16_probe.comp - check whether the device's default float -> half conversion rounds
+// to nearest even (as the reference paths do). Midpoint values where round-toward-zero
+// would differ are converted and written back as half.
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 1) in;
+layout(binding = 1, std430) writeonly buffer SY { float16_t y[]; };
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= 8u) return;
+    const uint bits[8] = uint[8](0x3f803000u, 0xbf803000u, 0x3f803001u, 0x3f802fffu,
+                                 0x33000001u, 0x47800000u, 0x477ff000u, 0xbf803001u);
+    y[i] = float16_t(uintBitsToFloat(bits[i]));
+}

@@ -29,6 +29,7 @@ private:
     void create_layouts();
     VkBuffer make_buffer(VkDeviceSize bytes, VkDeviceSize* off_out = nullptr);
     VkPipeline pipeline(ShId id);
+    void probe_fp16_rounding();
     VkDescriptorSet alloc_ds();
     void write_ds(VkDescriptorSet ds, std::initializer_list<VkBuffer> bufs, int output_binding = -1);
     bool find_memory(VkDeviceSize bytes, VkMemoryPropertyFlags flags, uint32_t* out) const;
@@ -62,6 +63,7 @@ private:
     int want_dev_ = -1;
     std::string name_ = "vulkan", info_;
     bool fp16_ = false;
+    bool fp16_native_rne_ = false;
     bool cm_conv_ = false;
     ShId cm_sh_ = S_CONV_CM;
     int cm_tile_oc_ = 64;

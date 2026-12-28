@@ -231,6 +231,7 @@ enum ShId {
     S_MATMUL32,
     S_MATMUL32_HS,
     S_MATMUL32_TB,
+    S_FP16_PROBE,
     // Winograd F(4,3) 3x3s1 fp16-storage / fp32-accumulation kernels.
     S_CONV_WINO_IN,
     S_CONV_WINO_IN16,
@@ -268,6 +269,7 @@ struct Probe {
     uint32_t min_subgroup = 0, max_subgroup = 0;
     VkShaderStageFlags subgroup_stages = 0;
     bool memmodel = false, device_scope = false, timestamps = false;
+    bool rte_f16 = false;
     // VK_AMD_shader_core_properties: the only portable way to learn the CU count. Absent on
     // NVIDIA, where we fall back to the advertised device type.
     bool ext_coreprops = false;
@@ -283,6 +285,7 @@ struct Cmd {
     ShId sh = S_ELEM1;
     VkPipeline pipe = VK_NULL_HANDLE;
     VkDescriptorSet ds = VK_NULL_HANDLE;
+    VkBuffer ds_bufs[6] = {};  // descriptors last written by write_ds(), for probe save/restore
     int push[kPushInts] = {0};
     uint32_t gx = 0, gy = 1, gz = 1;  // gx == 0 means "plain buffer copy" (csrc -> cdst)
     VkBuffer csrc = VK_NULL_HANDLE;

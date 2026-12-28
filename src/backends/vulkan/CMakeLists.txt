@@ -52,7 +52,7 @@ if(YOLO_HAS_VULKAN)
         OUTPUT "${spv}"
         COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=${fp16}" "-DUSE_FP16_SHARED=${fp16}"
                 -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/${shader}.comp"
-        DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/${shader}.comp"
+        DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/${shader}.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
         COMMENT "glslc ${shader} (USE_FP16=${fp16})"
         VERBATIM)
       list(APPEND YOLO_SPV_FILES "${spv}")
@@ -71,7 +71,7 @@ if(YOLO_HAS_VULKAN)
       OUTPUT "${spv}"
       COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=0" "-DUSE_FP16_SHARED=0" "-D${def}=1"
               -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc attribution variant ${def}" VERBATIM)
     list(APPEND YOLO_SPV_FILES "${spv}")
   endforeach()
@@ -90,7 +90,7 @@ if(YOLO_HAS_VULKAN)
         OUTPUT "${spv}"
         COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=${fp16}" "-DCHAIN_THREADS=${threads}"
                 -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/maxpool_chain.comp"
-        DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/maxpool_chain.comp"
+        DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/maxpool_chain.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
         COMMENT "glslc maxpool_chain t${threads} (USE_FP16=${fp16})"
         VERBATIM)
       list(APPEND YOLO_SPV_FILES "${spv}")
@@ -107,7 +107,7 @@ if(YOLO_HAS_VULKAN)
       OUTPUT "${spv}"
       COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=${fp16}" "-DMATMUL_TILE=32"
               -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/matmul.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/matmul.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/matmul.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc matmul tile=32 (USE_FP16=${fp16})"
       VERBATIM)
     list(APPEND YOLO_SPV_FILES "${spv}")
@@ -117,7 +117,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_MATMUL32_HS}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DMATMUL_TILE=32" "-DMATMUL_F16_SHARED=1"
             -o "${YOLO_SPV_MATMUL32_HS}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/matmul.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/matmul.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/matmul.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc matmul tile=32 half shared (USE_FP16=1)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_MATMUL32_HS}")
@@ -126,7 +126,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_MATMUL32_TB}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O
             -o "${YOLO_SPV_MATMUL32_TB}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/matmul32_tb.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/matmul32_tb.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/matmul32_tb.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc matmul tile=32 transposed B"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_MATMUL32_TB}")
@@ -147,7 +147,7 @@ if(YOLO_HAS_VULKAN)
               "-DCONV_PATCH_CHB=${chb}" "-DCONV_PATCH_THREADS=${threads}"
               "-DCONV_PATCH_VEC_STORE=${vec_store}"
               -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc conv patch chb${chb} t${threads} vec${vec_store} (packed fp16 accumulate)"
       VERBATIM)
     list(APPEND YOLO_SPV_FILES "${spv}")
@@ -169,7 +169,7 @@ if(YOLO_HAS_VULKAN)
               "-DCONV_PATCH_STRIDE=2" "-DCONV_PATCH_CHB=${chb}" "-DCONV_PATCH_THREADS=${threads}"
               "-DCONV_PATCH_VEC_STORE=${vec_store}"
               -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc conv patch s2 chb${chb} t${threads} vec${vec_store} (packed fp16 accumulate)"
       VERBATIM)
     list(APPEND YOLO_SPV_FILES "${spv}")
@@ -185,7 +185,7 @@ if(YOLO_HAS_VULKAN)
       OUTPUT "${spv}"
       COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=${fp16}" "-DUPSAMPLE_VEC4=1"
               -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/upsample.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/upsample.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/upsample.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc upsample vec4 (USE_FP16=${fp16})"
       VERBATIM)
     list(APPEND YOLO_SPV_FILES "${spv}")
@@ -201,7 +201,7 @@ if(YOLO_HAS_VULKAN)
       OUTPUT "${spv}"
       COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=${fp16}" "-DSOFTMAX_SUBGROUP=1"
               -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/softmax.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/softmax.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/softmax.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc softmax subgroup (USE_FP16=${fp16})"
       VERBATIM)
     list(APPEND YOLO_SPV_FILES "${spv}")
@@ -217,7 +217,7 @@ if(YOLO_HAS_VULKAN)
       OUTPUT "${spv}"
       COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=${fp16}" "-DDW_VEC4=1"
               -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_dw.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_dw.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_dw.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc conv_dw vec4 (USE_FP16=${fp16})"
       VERBATIM)
     list(APPEND YOLO_SPV_FILES "${spv}")
@@ -233,7 +233,7 @@ if(YOLO_HAS_VULKAN)
       OUTPUT "${spv}"
       COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=${fp16}" "-DMAXPOOL_VEC4=1"
               -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/maxpool.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/maxpool.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/maxpool.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc maxpool vec4 (USE_FP16=${fp16})"
       VERBATIM)
     list(APPEND YOLO_SPV_FILES "${spv}")
@@ -242,50 +242,50 @@ if(YOLO_HAS_VULKAN)
   add_custom_command(OUTPUT "${YOLO_SPV_SIMT_T64_1X1_F16ACC}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=1" "-DCONV_TILE_N=32" "-DCONV_THREADS=64" "-DCONV_DIRECT_A=1"
             -o "${YOLO_SPV_SIMT_T64_1X1_F16ACC}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" COMMENT "glslc conv 1x1 t64 f16acc" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv 1x1 t64 f16acc" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_T64_1X1_F16ACC}")
   set(YOLO_SPV_SIMT_T64_1X1_F32 "${YOLO_SPV_DIR}/conv_gemm_simt_t64_1x1_f32.spv")
   add_custom_command(OUTPUT "${YOLO_SPV_SIMT_T64_1X1_F32}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=0" "-DUSE_FP16_SHARED=0" "-DCONV_TILE_N=32" "-DCONV_THREADS=64" "-DCONV_DIRECT_A=1"
             -o "${YOLO_SPV_SIMT_T64_1X1_F32}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" COMMENT "glslc conv 1x1 t64 f32" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv 1x1 t64 f32" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_T64_1X1_F32}")
   set(YOLO_SPV_SIMT_T128_1X1_F16ACC "${YOLO_SPV_DIR}/conv_gemm_simt_t128_1x1_f16acc_f16.spv")
   add_custom_command(OUTPUT "${YOLO_SPV_SIMT_T128_1X1_F16ACC}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=1" "-DCONV_THREADS=128" "-DCONV_DIRECT_A=1"
             -o "${YOLO_SPV_SIMT_T128_1X1_F16ACC}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" COMMENT "glslc conv 1x1 t128 f16acc" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv 1x1 t128 f16acc" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_T128_1X1_F16ACC}")
   set(YOLO_SPV_SIMT_T128_1X1_F32 "${YOLO_SPV_DIR}/conv_gemm_simt_t128_1x1_f32.spv")
   add_custom_command(OUTPUT "${YOLO_SPV_SIMT_T128_1X1_F32}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=0" "-DUSE_FP16_SHARED=0" "-DCONV_THREADS=128" "-DCONV_DIRECT_A=1"
             -o "${YOLO_SPV_SIMT_T128_1X1_F32}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" COMMENT "glslc conv 1x1 t128 f32" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv 1x1 t128 f32" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_T128_1X1_F32}")
   set(YOLO_SPV_SIMT_T256_1X1_F16ACC "${YOLO_SPV_DIR}/conv_gemm_simt_t256_1x1_f16acc_f16.spv")
   add_custom_command(OUTPUT "${YOLO_SPV_SIMT_T256_1X1_F16ACC}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=1" "-DCONV_DIRECT_A=1"
             -o "${YOLO_SPV_SIMT_T256_1X1_F16ACC}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" COMMENT "glslc conv 1x1 t256 f16acc" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv 1x1 t256 f16acc" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_T256_1X1_F16ACC}")
   set(YOLO_SPV_SIMT_T256_1X1_F32 "${YOLO_SPV_DIR}/conv_gemm_simt_t256_1x1_f32.spv")
   add_custom_command(OUTPUT "${YOLO_SPV_SIMT_T256_1X1_F32}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=0" "-DUSE_FP16_SHARED=0" "-DCONV_DIRECT_A=1"
             -o "${YOLO_SPV_SIMT_T256_1X1_F32}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" COMMENT "glslc conv 1x1 t256 f32" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv 1x1 t256 f32" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_T256_1X1_F32}")
   foreach(threads IN ITEMS 128 256)
     set(vec_f16 "${YOLO_SPV_DIR}/conv_gemm_simt_vec_t${threads}_f16acc_f16.spv")
     add_custom_command(OUTPUT "${vec_f16}"
       COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=1" "-DCONV_THREADS=${threads}" "-DCONV_VEC_STORE=1"
               -o "${vec_f16}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" COMMENT "glslc conv vec store t${threads} f16acc" VERBATIM)
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv vec store t${threads} f16acc" VERBATIM)
     list(APPEND YOLO_SPV_FILES "${vec_f16}")
     set(vec_f32 "${YOLO_SPV_DIR}/conv_gemm_simt_vec_t${threads}_f32.spv")
     add_custom_command(OUTPUT "${vec_f32}"
       COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=0" "-DUSE_FP16_SHARED=0" "-DCONV_THREADS=${threads}" "-DCONV_VEC_STORE=1"
               -o "${vec_f32}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" COMMENT "glslc conv vec store t${threads} f32" VERBATIM)
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv vec store t${threads} f32" VERBATIM)
     list(APPEND YOLO_SPV_FILES "${vec_f32}")
   endforeach()
   foreach(spec IN ITEMS "64;32" "128;64" "256;64")
@@ -296,7 +296,7 @@ if(YOLO_HAS_VULKAN)
       COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=1"
               "-DCONV_TILE_N=${tile_n}" "-DCONV_THREADS=${threads}" "-DCONV_DIRECT_A=1" "-DCONV_VEC_STORE=1"
               -o "${vec_f16}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc conv vec store 1x1 t${threads} f16acc" VERBATIM)
     list(APPEND YOLO_SPV_FILES "${vec_f16}")
     set(vec_f32 "${YOLO_SPV_DIR}/conv_gemm_simt_vec_t${threads}_1x1_f32.spv")
@@ -304,7 +304,7 @@ if(YOLO_HAS_VULKAN)
       COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=0" "-DUSE_FP16_SHARED=0"
               "-DCONV_TILE_N=${tile_n}" "-DCONV_THREADS=${threads}" "-DCONV_DIRECT_A=1" "-DCONV_VEC_STORE=1"
               -o "${vec_f32}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc conv vec store 1x1 t${threads} f32" VERBATIM)
     list(APPEND YOLO_SPV_FILES "${vec_f32}")
   endforeach()
@@ -320,7 +320,7 @@ if(YOLO_HAS_VULKAN)
         OUTPUT "${spv}"
         COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=${fp16}" "-DELEM2_THREADS=${elem_threads}"
                 -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/elem2.comp"
-        DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/elem2.comp"
+        DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/elem2.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
         COMMENT "glslc elem2 threads=${elem_threads} (USE_FP16=${fp16})"
         VERBATIM)
       list(APPEND YOLO_SPV_FILES "${spv}")
@@ -330,97 +330,97 @@ if(YOLO_HAS_VULKAN)
   add_custom_command(OUTPUT "${spv}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_F16_ACC=0" "-DCONV_PATCH_CHB=4" "-DCONV_PATCH_THREADS=128" "-DCONV_PATCH_VEC_STORE=0"
             -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" COMMENT "glslc conv patch chb4 t128 vec0 (fp16 storage fp32 acc)" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv patch chb4 t128 vec0 (fp16 storage fp32 acc)" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${spv}")
   set(spv "${YOLO_SPV_DIR}/conv_gemm_patch_c4_t128_vec_f16.spv")
   add_custom_command(OUTPUT "${spv}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_F16_ACC=0" "-DCONV_PATCH_CHB=4" "-DCONV_PATCH_THREADS=128" "-DCONV_PATCH_VEC_STORE=1"
             -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" COMMENT "glslc conv patch chb4 t128 vec1 (fp16 storage fp32 acc)" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv patch chb4 t128 vec1 (fp16 storage fp32 acc)" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${spv}")
   set(spv "${YOLO_SPV_DIR}/conv_gemm_patch_c4_t256_f16.spv")
   add_custom_command(OUTPUT "${spv}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_F16_ACC=0" "-DCONV_PATCH_CHB=4" "-DCONV_PATCH_THREADS=256" "-DCONV_PATCH_VEC_STORE=0"
             -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" COMMENT "glslc conv patch chb4 t256 vec0 (fp16 storage fp32 acc)" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv patch chb4 t256 vec0 (fp16 storage fp32 acc)" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${spv}")
   set(spv "${YOLO_SPV_DIR}/conv_gemm_patch_c4_t256_vec_f16.spv")
   add_custom_command(OUTPUT "${spv}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_F16_ACC=0" "-DCONV_PATCH_CHB=4" "-DCONV_PATCH_THREADS=256" "-DCONV_PATCH_VEC_STORE=1"
             -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" COMMENT "glslc conv patch chb4 t256 vec1 (fp16 storage fp32 acc)" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv patch chb4 t256 vec1 (fp16 storage fp32 acc)" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${spv}")
   set(spv "${YOLO_SPV_DIR}/conv_gemm_patch_c16_t128_f16.spv")
   add_custom_command(OUTPUT "${spv}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_F16_ACC=0" "-DCONV_PATCH_CHB=16" "-DCONV_PATCH_THREADS=128" "-DCONV_PATCH_VEC_STORE=0"
             -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" COMMENT "glslc conv patch chb16 t128 vec0 (fp16 storage fp32 acc)" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv patch chb16 t128 vec0 (fp16 storage fp32 acc)" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${spv}")
   set(spv "${YOLO_SPV_DIR}/conv_gemm_patch_c16_t128_vec_f16.spv")
   add_custom_command(OUTPUT "${spv}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_F16_ACC=0" "-DCONV_PATCH_CHB=16" "-DCONV_PATCH_THREADS=128" "-DCONV_PATCH_VEC_STORE=1"
             -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" COMMENT "glslc conv patch chb16 t128 vec1 (fp16 storage fp32 acc)" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv patch chb16 t128 vec1 (fp16 storage fp32 acc)" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${spv}")
   set(spv "${YOLO_SPV_DIR}/conv_gemm_patch_c16_t256_f16.spv")
   add_custom_command(OUTPUT "${spv}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_F16_ACC=0" "-DCONV_PATCH_CHB=16" "-DCONV_PATCH_THREADS=256" "-DCONV_PATCH_VEC_STORE=0"
             -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" COMMENT "glslc conv patch chb16 t256 vec0 (fp16 storage fp32 acc)" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv patch chb16 t256 vec0 (fp16 storage fp32 acc)" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${spv}")
   set(spv "${YOLO_SPV_DIR}/conv_gemm_patch_c16_t256_vec_f16.spv")
   add_custom_command(OUTPUT "${spv}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_F16_ACC=0" "-DCONV_PATCH_CHB=16" "-DCONV_PATCH_THREADS=256" "-DCONV_PATCH_VEC_STORE=1"
             -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" COMMENT "glslc conv patch chb16 t256 vec1 (fp16 storage fp32 acc)" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv patch chb16 t256 vec1 (fp16 storage fp32 acc)" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${spv}")
   set(spv "${YOLO_SPV_DIR}/conv_gemm_patch_s2_c4_t128_f16.spv")
   add_custom_command(OUTPUT "${spv}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_F16_ACC=0" -DCONV_PATCH_STRIDE=2 "-DCONV_PATCH_CHB=4" "-DCONV_PATCH_THREADS=128" "-DCONV_PATCH_VEC_STORE=0"
             -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" COMMENT "glslc conv patch s2 chb4 t128 vec0 (fp16 storage fp32 acc)" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv patch s2 chb4 t128 vec0 (fp16 storage fp32 acc)" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${spv}")
   set(spv "${YOLO_SPV_DIR}/conv_gemm_patch_s2_c4_t128_vec_f16.spv")
   add_custom_command(OUTPUT "${spv}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_F16_ACC=0" -DCONV_PATCH_STRIDE=2 "-DCONV_PATCH_CHB=4" "-DCONV_PATCH_THREADS=128" "-DCONV_PATCH_VEC_STORE=1"
             -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" COMMENT "glslc conv patch s2 chb4 t128 vec1 (fp16 storage fp32 acc)" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv patch s2 chb4 t128 vec1 (fp16 storage fp32 acc)" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${spv}")
   set(spv "${YOLO_SPV_DIR}/conv_gemm_patch_s2_c4_t256_f16.spv")
   add_custom_command(OUTPUT "${spv}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_F16_ACC=0" -DCONV_PATCH_STRIDE=2 "-DCONV_PATCH_CHB=4" "-DCONV_PATCH_THREADS=256" "-DCONV_PATCH_VEC_STORE=0"
             -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" COMMENT "glslc conv patch s2 chb4 t256 vec0 (fp16 storage fp32 acc)" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv patch s2 chb4 t256 vec0 (fp16 storage fp32 acc)" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${spv}")
   set(spv "${YOLO_SPV_DIR}/conv_gemm_patch_s2_c4_t256_vec_f16.spv")
   add_custom_command(OUTPUT "${spv}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_F16_ACC=0" -DCONV_PATCH_STRIDE=2 "-DCONV_PATCH_CHB=4" "-DCONV_PATCH_THREADS=256" "-DCONV_PATCH_VEC_STORE=1"
             -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" COMMENT "glslc conv patch s2 chb4 t256 vec1 (fp16 storage fp32 acc)" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv patch s2 chb4 t256 vec1 (fp16 storage fp32 acc)" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${spv}")
   set(spv "${YOLO_SPV_DIR}/conv_gemm_patch_s2_c16_t128_f16.spv")
   add_custom_command(OUTPUT "${spv}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_F16_ACC=0" -DCONV_PATCH_STRIDE=2 "-DCONV_PATCH_CHB=16" "-DCONV_PATCH_THREADS=128" "-DCONV_PATCH_VEC_STORE=0"
             -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" COMMENT "glslc conv patch s2 chb16 t128 vec0 (fp16 storage fp32 acc)" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv patch s2 chb16 t128 vec0 (fp16 storage fp32 acc)" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${spv}")
   set(spv "${YOLO_SPV_DIR}/conv_gemm_patch_s2_c16_t128_vec_f16.spv")
   add_custom_command(OUTPUT "${spv}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_F16_ACC=0" -DCONV_PATCH_STRIDE=2 "-DCONV_PATCH_CHB=16" "-DCONV_PATCH_THREADS=128" "-DCONV_PATCH_VEC_STORE=1"
             -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" COMMENT "glslc conv patch s2 chb16 t128 vec1 (fp16 storage fp32 acc)" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv patch s2 chb16 t128 vec1 (fp16 storage fp32 acc)" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${spv}")
   set(spv "${YOLO_SPV_DIR}/conv_gemm_patch_s2_c16_t256_f16.spv")
   add_custom_command(OUTPUT "${spv}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_F16_ACC=0" -DCONV_PATCH_STRIDE=2 "-DCONV_PATCH_CHB=16" "-DCONV_PATCH_THREADS=256" "-DCONV_PATCH_VEC_STORE=0"
             -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" COMMENT "glslc conv patch s2 chb16 t256 vec0 (fp16 storage fp32 acc)" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv patch s2 chb16 t256 vec0 (fp16 storage fp32 acc)" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${spv}")
   set(spv "${YOLO_SPV_DIR}/conv_gemm_patch_s2_c16_t256_vec_f16.spv")
   add_custom_command(OUTPUT "${spv}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_F16_ACC=0" -DCONV_PATCH_STRIDE=2 "-DCONV_PATCH_CHB=16" "-DCONV_PATCH_THREADS=256" "-DCONV_PATCH_VEC_STORE=1"
             -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" COMMENT "glslc conv patch s2 chb16 t256 vec1 (fp16 storage fp32 acc)" VERBATIM)
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_patch.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl" COMMENT "glslc conv patch s2 chb16 t256 vec1 (fp16 storage fp32 acc)" VERBATIM)
   list(APPEND YOLO_SPV_FILES "${spv}")
   # FP16 storage with fp32 accumulation (USE_F16_ACC=0): direct-A 1x1 and vec-store variants.
   foreach(spec IN ITEMS "64;32" "128;64" "256;64")
@@ -431,7 +431,7 @@ if(YOLO_HAS_VULKAN)
       COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=0"
               "-DCONV_TILE_N=${tile_n}" "-DCONV_THREADS=${threads}" "-DCONV_DIRECT_A=1"
               -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc conv 1x1 t${threads} f16 storage fp32 acc" VERBATIM)
     list(APPEND YOLO_SPV_FILES "${spv}")
     set(spv "${YOLO_SPV_DIR}/conv_gemm_simt_vec_t${threads}_1x1_f16.spv")
@@ -439,7 +439,7 @@ if(YOLO_HAS_VULKAN)
       COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=0"
               "-DCONV_TILE_N=${tile_n}" "-DCONV_THREADS=${threads}" "-DCONV_DIRECT_A=1" "-DCONV_VEC_STORE=1"
               -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc conv vec store 1x1 t${threads} f16 storage fp32 acc" VERBATIM)
     list(APPEND YOLO_SPV_FILES "${spv}")
   endforeach()
@@ -449,7 +449,7 @@ if(YOLO_HAS_VULKAN)
       COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=0"
               "-DCONV_THREADS=${threads}" "-DCONV_VEC_STORE=1"
               -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc conv vec store t${threads} f16 storage fp32 acc" VERBATIM)
     list(APPEND YOLO_SPV_FILES "${spv}")
   endforeach()
@@ -458,7 +458,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_SIMT_F32SHARED}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=0"
             -o "${YOLO_SPV_SIMT_F32SHARED}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_simt (fp16 storage, fp32 shared A/B)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_F32SHARED}")
@@ -468,7 +468,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_SIMT_F16ACC}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=1"
             -o "${YOLO_SPV_SIMT_F16ACC}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_simt (fp16 storage and packed fp16 accumulate)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_F16ACC}")
@@ -478,7 +478,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_SIMT_T128_F16ACC}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=1" "-DCONV_THREADS=128"
             -o "${YOLO_SPV_SIMT_T128_F16ACC}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_simt 64x64 threads=128 (packed fp16 accumulate)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_T128_F16ACC}")
@@ -487,7 +487,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_SIMT_N32_F16ACC}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=1" "-DCONV_TILE_N=32" "-DCONV_THREADS=128"
             -o "${YOLO_SPV_SIMT_N32_F16ACC}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_simt narrow 64x32 (packed fp16 accumulate)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_N32_F16ACC}")
@@ -497,7 +497,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_SIMT_T128_BK32_F16ACC}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=1" "-DCONV_THREADS=128" "-DCONV_BK=32"
             -o "${YOLO_SPV_SIMT_T128_BK32_F16ACC}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_simt 64x64 threads=128 BK=32 (packed fp16 accumulate)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_T128_BK32_F16ACC}")
@@ -506,7 +506,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_SIMT_T128_F16}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=0" "-DCONV_THREADS=128"
             -o "${YOLO_SPV_SIMT_T128_F16}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_simt 64x64 threads=128 (fp16 storage, fp32 accumulate)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_T128_F16}")
@@ -516,7 +516,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_SIMT_T128_F32}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=0" "-DUSE_FP16_SHARED=0" "-DCONV_THREADS=128"
             -o "${YOLO_SPV_SIMT_T128_F32}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_simt 64x64 threads=128 (fp32)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_T128_F32}")
@@ -525,7 +525,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_SIMT_N32_T64_F16ACC}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=1" "-DCONV_TILE_N=32" "-DCONV_THREADS=64"
             -o "${YOLO_SPV_SIMT_N32_T64_F16ACC}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_simt narrow 64x32 threads=64 (packed fp16 accumulate)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_N32_T64_F16ACC}")
@@ -534,7 +534,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_SIMT_N32_T64_F16}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=0" "-DCONV_TILE_N=32" "-DCONV_THREADS=64"
             -o "${YOLO_SPV_SIMT_N32_T64_F16}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_simt narrow 64x32 threads=64 (fp16 storage, fp32 accumulate)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_N32_T64_F16}")
@@ -544,7 +544,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_SIMT_N32_T64_F32}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=0" "-DUSE_FP16_SHARED=0" "-DCONV_TILE_N=32" "-DCONV_THREADS=64"
             -o "${YOLO_SPV_SIMT_N32_T64_F32}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_simt narrow 64x32 threads=64 (fp32)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_N32_T64_F32}")
@@ -553,7 +553,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_SIMT_N32_F16}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=0" "-DCONV_TILE_N=32" "-DCONV_THREADS=128"
             -o "${YOLO_SPV_SIMT_N32_F16}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_simt narrow 64x32 (fp16 storage, fp32 accumulate)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_N32_F16}")
@@ -563,7 +563,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_SIMT_N32_F32}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=0" "-DUSE_FP16_SHARED=0" "-DCONV_TILE_N=32" "-DCONV_THREADS=128"
             -o "${YOLO_SPV_SIMT_N32_F32}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_simt narrow 64x32 (fp32)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_N32_F32}")
@@ -573,7 +573,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_SIMT_N32_BK32_F16ACC}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=1" "-DCONV_TILE_N=32" "-DCONV_THREADS=128" "-DCONV_BK=32"
             -o "${YOLO_SPV_SIMT_N32_BK32_F16ACC}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_simt narrow 64x32 BK=32 (packed fp16 accumulate)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_N32_BK32_F16ACC}")
@@ -583,7 +583,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_SIMT_N32_BK32_F16}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=0" "-DCONV_TILE_N=32" "-DCONV_THREADS=128" "-DCONV_BK=32"
             -o "${YOLO_SPV_SIMT_N32_BK32_F16}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_simt narrow 64x32 BK=32 (fp16 storage, fp32 accumulate)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_N32_BK32_F16}")
@@ -593,7 +593,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_SIMT_N32_BK32_F32}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=0" "-DUSE_FP16_SHARED=0" "-DCONV_TILE_N=32" "-DCONV_THREADS=128" "-DCONV_BK=32"
             -o "${YOLO_SPV_SIMT_N32_BK32_F32}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_simt narrow 64x32 BK=32 (fp32)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_N32_BK32_F32}")
@@ -602,7 +602,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_SIMT_BK32_F16ACC}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=1" "-DCONV_BK=32"
             -o "${YOLO_SPV_SIMT_BK32_F16ACC}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_simt BK=32 (packed fp16 accumulate)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_BK32_F16ACC}")
@@ -612,7 +612,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_SIMT_BK32_F16}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=0" "-DCONV_BK=32"
             -o "${YOLO_SPV_SIMT_BK32_F16}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_simt BK=32 (fp16 storage, fp32 accumulate)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_BK32_F16}")
@@ -622,7 +622,7 @@ if(YOLO_HAS_VULKAN)
     OUTPUT "${YOLO_SPV_SIMT_BK32_F32}"
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=0" "-DUSE_FP16_SHARED=0" "-DCONV_BK=32"
             -o "${YOLO_SPV_SIMT_BK32_F32}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_simt BK=32 (fp32)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_SIMT_BK32_F32}")
@@ -634,7 +634,7 @@ if(YOLO_HAS_VULKAN)
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3
             "-DCONV_CM_OC=64" "-DCONV_CM_PQ=128" "-DCONV_CM_WM=32" "-DCONV_CM_WN=32"
             -o "${YOLO_SPV_CM}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_cm.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_cm.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_cm.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_gemm_cm 64x128 (KHR cooperative matrix, f16 accumulate)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_CM}")
@@ -651,7 +651,7 @@ if(YOLO_HAS_VULKAN)
       COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3
               "-DCONV_CM_OC=${oc}" "-DCONV_CM_PQ=${pq}" "-DCONV_CM_WM=${wm}" "-DCONV_CM_WN=${wn}"
               -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_cm.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_cm.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_cm.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc conv_gemm_cm ${tag} (KHR cooperative matrix, f16 accumulate)"
       VERBATIM)
     list(APPEND YOLO_SPV_FILES "${spv}")
@@ -669,7 +669,7 @@ if(YOLO_HAS_VULKAN)
               "-DUSE_FP16=1" "-DUSE_FP16_SHARED=1" "-DUSE_F16_ACC=1"
               "-DCONV_TILE_M=${tm}" "-DCONV_TILE_N=${tn}" "-DCONV_THREADS=256"
               -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc conv_gemm_simt ${tag} (packed fp16 accumulate)"
       VERBATIM)
     list(APPEND YOLO_SPV_FILES "${spv}")
@@ -681,7 +681,7 @@ if(YOLO_HAS_VULKAN)
                 "-DUSE_FP16=0" "-DUSE_FP16_SHARED=0"
                 "-DCONV_TILE_M=${tm}" "-DCONV_TILE_N=${tn}" "-DCONV_THREADS=256"
                 -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
-        DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp"
+        DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_gemm_simt.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
         COMMENT "glslc conv_gemm_simt ${tag} (fp32)"
         VERBATIM)
       list(APPEND YOLO_SPV_FILES "${spv}")
@@ -703,7 +703,7 @@ if(YOLO_HAS_VULKAN)
     add_custom_command(
       OUTPUT "${spv}"
       COMMAND ${cmd}
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/${src}"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/${src}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc conv_wino_${tag} (F(4,3), fp16 storage)"
       VERBATIM)
     list(APPEND YOLO_SPV_FILES "${spv}")
@@ -714,7 +714,7 @@ if(YOLO_HAS_VULKAN)
     COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DWINO_V16=1"
             -o "${YOLO_SPV_DIR}/conv_wino_in16_f16.spv"
             "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_wino_in.comp"
-    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_wino_in.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_wino_in.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
     COMMENT "glslc conv_wino_in16 (fp16 transformed input)"
     VERBATIM)
   list(APPEND YOLO_SPV_FILES "${YOLO_SPV_DIR}/conv_wino_in16_f16.spv")
@@ -730,7 +730,7 @@ if(YOLO_HAS_VULKAN)
       OUTPUT "${spv}"
       COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "${d1}" "${d2}" "${d3}"
               -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_wino_gemm_cm.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_wino_gemm_cm.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_wino_gemm_cm.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc conv_wino_gemm_cm ${tag} (f32 accumulate)"
       VERBATIM)
     list(APPEND YOLO_SPV_FILES "${spv}")
@@ -746,11 +746,21 @@ if(YOLO_HAS_VULKAN)
       OUTPUT "${spv}"
       COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "${d1}" "${d2}"
               -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_wino_gemm.comp"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_wino_gemm.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_wino_gemm.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
       COMMENT "glslc conv_wino_${tag} (F(4,3), narrow-M GEMM)"
       VERBATIM)
     list(APPEND YOLO_SPV_FILES "${spv}")
   endforeach()
+  # Device capability probe: test whether the default OpFConvert is already RNE.
+  set(spv "${YOLO_SPV_DIR}/fp16_probe_f16.spv")
+  add_custom_command(
+    OUTPUT "${spv}"
+    COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O
+            -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_probe.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_probe.comp"
+    COMMENT "glslc fp16 capability probe"
+    VERBATIM)
+  list(APPEND YOLO_SPV_FILES "${spv}")
   set(YOLO_VK_HEADER "${YOLO_VK_GEN_DIR}/spv_shaders.h")
   add_custom_command(
     OUTPUT "${YOLO_VK_HEADER}"

@@ -1,14 +1,18 @@
 // conv_dw_k3s1.comp - specialized depthwise 3x3 stride1 pad1, 4 output columns/thread.
 // v: 0 IH 1 IW 2 OH 3 OW 4 C 5 xoff 6 woff 7 yoff 8 boff 9 act 10 total
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "fp16_rne.glsl"
 #if USE_FP16
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define ST float16_t
 #define V4 f16vec4
+#define V4_RNE(x) V4(f16_rne4(x))
 #else
 #define ST float
 #define V4 vec4
+#define V4_RNE(x) x
 #endif
 
 layout(local_size_x = 256) in;
@@ -59,6 +63,6 @@ void main() {
         }
         acc += vec4(float(b[P_BOFF + c]));
         if (P_ACT != 0) acc = acc / (vec4(1.0) + exp(-acc));
-        y4[(P_YOFF + vi * 4) >> 2] = V4(acc);
+        y4[(P_YOFF + vi * 4) >> 2] = V4_RNE(acc);
     }
 }

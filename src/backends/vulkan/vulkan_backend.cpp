@@ -204,6 +204,7 @@ void VkBackend::prepare(Model& m) {
         fprintf(stderr, "note: %s lacks 16-bit storage; --fp16 ignored, running fp32\n", probe_.props.deviceName);
     create_cmd();
     create_layouts();
+    if (fp16_) fp16_native_rne_ = true;  // optimistic: probe corrects RTZ devices below
     // KHR cooperative-matrix remains an explicit opt-in: its win is highly shape and
     // driver dependent, and on the current RTX target it is slower than the tuned SIMT
     // convolution. gfx1036 (64-lane subgroup) always stays on SIMT.
@@ -387,7 +388,6 @@ void VkBackend::prepare(Model& m) {
     pci.poolSizeCount = 1;
     pci.pPoolSizes = &ps;
     VK_CHECK(vkCreateDescriptorPool(dev_, &pci, nullptr, &dpool_));
-
     build_views();
     build_concat_alias();  // before upload_weights: the koff tables depend on it
     build_add_fusion();
@@ -396,6 +396,22 @@ void VkBackend::prepare(Model& m) {
     build_maxpool_chain_fusion();
     upload_weights();
     build_commands();
+    if (fp16_) {
+        if (getenv("YOLO_INFO"))
+            fprintf(stderr, "vk: fp16 RTE decorations = %s\n", probe_.rte_f16 ? "on" : "off (probe/helper)");
+        if (!probe_.rte_f16) {
+            probe_fp16_rounding();
+            if (!fp16_native_rne_) {
+                // The native conversion is RTZ: recreate the pipelines with the software RNE helper.
+                for (auto& c : cmds_) c.pipe = VK_NULL_HANDLE;
+                for (auto& kv : pipes_)
+                    if (kv.second) vkDestroyPipeline(dev_, kv.second, nullptr);
+                pipes_.clear();
+                for (auto& c : cmds_)
+                    if (c.gx != 0) c.pipe = pipeline(c.sh);
+            }
+        }
+    }
     (void)weight_bytes;
     if (want_time_ && probe_.timestamps) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};

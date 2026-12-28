@@ -8,6 +8,8 @@
 //   SPDX-License-Identifier: BSD-3-Clause
 // Arithmetic is fp32 and V stays fp32 (rounding it to fp16 increased detection-box error).
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "fp16_rne.glsl"
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
@@ -89,7 +91,7 @@ void main() {
         bt6(tmp[i][0], tmp[i][1], tmp[i][2], tmp[i][3], tmp[i][4], tmp[i][5], o);
         for (int j = 0; j < 6; j++) {
 #if WINO_V16
-            v[(i * 6 + j) * pstep + voff] = float16_t(o[j]);
+            v[(i * 6 + j) * pstep + voff] = float16_t(f16_rne(o[j]));
 #else
             v[(i * 6 + j) * pstep + voff] = o[j];
 #endif

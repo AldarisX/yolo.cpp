@@ -10,6 +10,8 @@
 // path on devices whose subgroup size is 32 or that can force that width through
 // the standard VK_EXT_subgroup_size_control extension.
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "fp16_rne.glsl"
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -171,6 +173,6 @@ void main() {
         if (gm >= uint(P_M) || gn >= uint(P_OC)) continue;
         float v = float(sC[oc * CSTR + m]) + float(b[P_BOFF + int(gn)]);
         if (P_ACT != 0) v = v / (1.0 + exp(-v));
-        y[P_YOFF + int(gn) * P_M + int(gm)] = float16_t(v);
+        y[P_YOFF + int(gn) * P_M + int(gm)] = float16_t(f16_rne(v));
     }
 }

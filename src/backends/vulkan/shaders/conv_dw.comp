@@ -2,14 +2,20 @@
 // v: 0 IH 1 IW 2 OH 3 OW 4 C 5 kh 6 kw 7 sh 8 sw 9 ph 10 pw 11 act
 //    12 xoff 13 woff 14 yoff 15 boff 16 total
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "fp16_rne.glsl"
 #if USE_FP16
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define ST float16_t
 #define V4 f16vec4
+#define ST_RNE(x) ST(f16_rne(x))
+#define V4_RNE(x) V4(f16_rne4(x))
 #else
 #define ST float
 #define V4 vec4
+#define ST_RNE(x) ST(x)
+#define V4_RNE(x) x
 #endif
 
 #ifndef DW_VEC4
@@ -76,7 +82,7 @@ void main() {
         }
         acc += vec4(float(b[P_BOFF + c]));
         if (P_ACT != 0) acc = acc / (vec4(1.0) + exp(-acc));
-        y4[(P_YOFF + vi * 4) >> 2] = V4(acc);
+        y4[(P_YOFF + vi * 4) >> 2] = V4_RNE(acc);
     }
 #else
     for (int idx = int(gl_GlobalInvocationID.x); idx < P_TOT; idx += int(gstride)) {
@@ -96,7 +102,7 @@ void main() {
         }
         acc += float(b[P_BOFF + c]);
         if (P_ACT != 0) acc = acc / (1.0 + exp(-acc));
-        y[P_YOFF + idx] = ST(acc);
+        y[P_YOFF + idx] = ST_RNE(acc);
     }
 #endif
 }

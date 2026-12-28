@@ -2,6 +2,8 @@
 // One workgroup computes an 8x8 spatial tile by 64 output channels. Sixteen input
 // channels are loaded once as a 10x10 halo and reused by all nine taps.
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "fp16_rne.glsl"
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
@@ -194,22 +196,23 @@ void main() {
         for (int i = 0; i < 4; i++) {
             float v = vv[i] + bv;
             if (P_ACT != 0) v = v / (1.0 + exp(-v));
-            if (P_ROFF >= 0) v = float(ST(v)) + float(r[P_ROFF + oc * P_M + mbase + i]);
+            if (P_ROFF >= 0) v = f16_rne_exact(v) + float(r[P_ROFF + oc * P_M + mbase + i]);
             outv[i] = v;
         }
         if (ox + 3 < P_OW) {
-            y4[(P_YOFF + oc * P_M + mbase) >> 2] = V4(outv[0], outv[1], outv[2], outv[3]);
+            y4[(P_YOFF + oc * P_M + mbase) >> 2] =
+                V4(f16_rne4(vec4(outv[0], outv[1], outv[2], outv[3])));
         } else {
             for (int i = 0; i < 4 && ox + i < P_OW; i++)
-                y4[(P_YOFF + oc * P_M + mbase + i) >> 2][(mbase + i) & 3] = ST(outv[i]);
+                y4[(P_YOFF + oc * P_M + mbase + i) >> 2][(mbase + i) & 3] = ST(f16_rne(outv[i]));
         }
 #else
         for (int i = 0; i < 4 && ox + i < P_OW; i++) {
             const int m = oy * P_OW + ox + i;
             float v = vv[i] + bv;
             if (P_ACT != 0) v = v / (1.0 + exp(-v));
-            if (P_ROFF >= 0) v = float(ST(v)) + float(r[P_ROFF + oc * P_M + m]);
-            y[P_YOFF + oc * P_M + m] = ST(v);
+            if (P_ROFF >= 0) v = f16_rne_exact(v) + float(r[P_ROFF + oc * P_M + m]);
+            y[P_YOFF + oc * P_M + m] = ST(f16_rne(v));
         }
 #endif
     }

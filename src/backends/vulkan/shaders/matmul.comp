@@ -4,12 +4,16 @@
 // MATMUL_TILE=16 gives one output per thread. MATMUL_TILE=32 keeps the same 256-thread
 // workgroup but computes a 32x32 tile, i.e. four outputs per thread and 4x fewer groups.
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "fp16_rne.glsl"
 #if USE_FP16
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define ST float16_t
+#define ST_RNE(x) ST(f16_rne(x))
 #else
 #define ST float
+#define ST_RNE(x) ST(x)
 #endif
 
 #ifndef MATMUL_TILE
@@ -85,7 +89,7 @@ void main() {
         if (m >= P_M) continue;
         for (int j = 0; j < R; j++) {
             const int n = n0 + tx + j * 16;
-            if (n < P_N) c[coff + m * P_N + n] = ST(acc[i][j]);
+            if (n < P_N) c[coff + m * P_N + n] = ST_RNE(acc[i][j]);
         }
     }
 }

@@ -24,14 +24,22 @@
 //
 //   Y[OC][M] = Wt[K][OC]^T * A[K][M]
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "fp16_rne.glsl"
 #if USE_FP16
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define ST float16_t
+#define ST_RNE(x) ST(f16_rne(x))
 #define V4 f16vec4
+#define V4_RNE(a, b, c, d) V4(f16_rne4(vec4(a, b, c, d)))
+#define ROUND_INTERMEDIATE_F16(x) f16_rne_exact(x)
 #else
 #define ST float
+#define ST_RNE(x) ST(x)
 #define V4 vec4
+#define V4_RNE(a, b, c, d) V4(a, b, c, d)
+#define ROUND_INTERMEDIATE_F16(x) (x)
 #endif
 
 #ifndef USE_FP16_SHARED
@@ -315,15 +323,15 @@ void main() {
             float v = acc[i][j] + bv;
 #endif
             if (P_ACT != 0) v = v / (1.0 + exp(-v));
-            if (P_ROFF >= 0) v = float(ST(v)) + float(r[P_ROFF + oc * P_M + mbase + i]);
+            if (P_ROFF >= 0) v = ROUND_INTERMEDIATE_F16(v) + float(r[P_ROFF + oc * P_M + mbase + i]);
             vvout[i] = v;
         }
         const int yi = (P_YOFF + oc * P_M + mbase) >> 2;
         if (mbase + 3 < P_M)
-            y4[yi] = V4(vvout[0], vvout[1], vvout[2], vvout[3]);
+            y4[yi] = V4_RNE(vvout[0], vvout[1], vvout[2], vvout[3]);
         else
             for (int i = 0; i < 4; i++)
-                if (mbase + i < P_M) y4[yi][i] = ST(vvout[i]);
+                if (mbase + i < P_M) y4[yi][i] = ST_RNE(vvout[i]);
 #else
         for (int i = 0; i < 4; i++) {
             const int m = m0 + p_lo + i;
@@ -334,8 +342,8 @@ void main() {
             float v = acc[i][j] + bv;
 #endif
             if (P_ACT != 0) v = v / (1.0 + exp(-v));
-            if (P_ROFF >= 0) v = float(ST(v)) + float(r[P_ROFF + oc * P_M + m]);
-            y[P_YOFF + oc * P_M + m] = ST(v);
+            if (P_ROFF >= 0) v = ROUND_INTERMEDIATE_F16(v) + float(r[P_ROFF + oc * P_M + m]);
+            y[P_YOFF + oc * P_M + m] = ST_RNE(v);
         }
 #endif
     }

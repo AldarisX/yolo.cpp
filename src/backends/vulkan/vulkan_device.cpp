@@ -28,6 +28,8 @@ void probe_device(VkInstance inst, VkPhysicalDevice pd, Probe& p) {
     VkPhysicalDeviceSubgroupProperties sg{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
     VkPhysicalDeviceSubgroupSizeControlPropertiesEXT ssp{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT};
+    VkPhysicalDeviceFloatControlsProperties fc{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES};
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     f2.pNext = &f11;
     f11.pNext = &f12;
@@ -39,6 +41,7 @@ void probe_device(VkInstance inst, VkPhysicalDevice pd, Probe& p) {
     VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     p2.pNext = &sg;
     sg.pNext = &ssp;
+    ssp.pNext = &fc;
     vkGetPhysicalDeviceProperties2(pd, &p2);
 
     p.subgroup = sg.subgroupSize;
@@ -59,6 +62,7 @@ void probe_device(VkInstance inst, VkPhysicalDevice pd, Probe& p) {
     p.max_subgroup = ssp.maxSubgroupSize;
     p.subgroup_stages = ssp.requiredSubgroupSizeStages;
     p.subgroup_arithmetic = (sg.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+    p.rte_f16 = fc.shaderRoundingModeRTEFloat16 != 0;
 
     // CU count is reported as a capability diagnostic when the vendor exposes it. The
     // convolution tile is selected from integrated/discrete memory behavior instead.

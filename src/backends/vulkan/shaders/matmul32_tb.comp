@@ -2,6 +2,8 @@
 // C[b] = A[b] (MxK) * B[b]^T, where B is stored row-major as [N][K].
 // B tiles are loaded four halfs at a time and transposed into a padded shared tile.
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "fp16_rne.glsl"
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
@@ -86,7 +88,7 @@ void main() {
         if (m >= P_M) continue;
         for (int j = 0; j < R; j++) {
             const int n = n0 + tx + j * 16;
-            if (n < P_N) c[coff + m * P_N + n] = ST(acc[i][j]);
+            if (n < P_N) c[coff + m * P_N + n] = ST(f16_rne(acc[i][j]));
         }
     }
 }

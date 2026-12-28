@@ -10,6 +10,8 @@
 // tile indices read the same plane/oc row contiguously (the M layout has T innermost), which
 // keeps the 36 plane loads coalesced within a warp.
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "fp16_rne.glsl"
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
@@ -20,7 +22,7 @@ layout(push_constant, std430) uniform PC { int v[32]; } pc;
 layout(binding = 0, std430) readonly buffer SM { float m_in[]; };
 layout(binding = 1, std430) readonly buffer SB { float16_t b[]; };
 layout(binding = 2, std430) readonly buffer SR { float16_t r[]; };
-layout(binding = 3, std430) writeonly buffer SY { float16_t y[]; };
+layout(binding = 3, std430) writeonly buffer SY { f16vec4 y4[]; };
 
 #define P_OH   pc.v[0]
 #define P_OW   pc.v[1]
@@ -79,13 +81,23 @@ void main() {
         at4(tmp[i][0], tmp[i][1], tmp[i][2], tmp[i][3], tmp[i][4], tmp[i][5], o);
         const int oy = ty * 4 + i;
         if (oy >= OH) continue;
+        const int ox0 = tx * 4;
+        const int base = P_YOFF + oc * hw + oy * OW + ox0;
+        float v[4];
         for (int j = 0; j < 4; j++) {
-            const int ox = tx * 4 + j;
-            if (ox >= OW) continue;
-            float v = o[j] + bias;
-            if (P_ACT == 1) v = v / (1.0 + exp(-v));
-            if (has_res) v += float(r[roff + oc * hw + oy * OW + ox]);
-            y[P_YOFF + oc * hw + oy * OW + ox] = float16_t(v);
+            const int ox = ox0 + j;
+            v[j] = o[j] + bias;
+            if (P_ACT == 1) v[j] = v[j] / (1.0 + exp(-v[j]));
+            if (has_res && ox < OW) v[j] += float(r[roff + oc * hw + oy * OW + ox]);
+        }
+        if (ox0 + 3 < OW && (base & 3) == 0) {
+            y4[base >> 2] = f16vec4(f16_rne4(vec4(v[0], v[1], v[2], v[3])));
+        } else {
+            for (int j = 0; j < 4; j++) {
+                if (ox0 + j >= OW) continue;
+                const int idx = base + j;
+                y4[idx >> 2][idx & 3] = float16_t(f16_rne(v[j]));
+            }
         }
     }
 }
