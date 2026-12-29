@@ -26,7 +26,10 @@ static void usage() {
         "usage: yolo --model <model.pt> [options]\n"
         "\n"
         "  --image <file.ppm>      input image (P6 PPM; convert with ffmpeg)\n"
-        "  --backend <name>        compute backend: cpu | onednn | hip | vulkan | rknpu (default cpu)\n"
+        "  --backend <name>        compute backend: cpu | cpu8 | onednn | hip | vulkan | rknpu (default cpu)\n"
+        "                          cpu8 is an experimental CPU INT8 backend for quantisation testing\n"
+        "  --quant <mode>          loading-time quantisation: none | w8a8 (default none)\n"
+        "                          w8a8 quantises 3x3 convs in CPU8 or Vulkan; 1x1 and Detect head stay high precision\n"
         "  --backends              list the backends this binary was built with, then exit\n"
         "  --vk-device <n|name>    pick the Vulkan device by index or name substring\n"
         "  --list-devices          list the Vulkan devices and exit\n"
@@ -61,6 +64,7 @@ static int run(int argc, char** argv) {
         dump_layers, json_path, vk_device, cpu_mask, cpu_name = "auto";
     int threads = 0, bench = 0, topk = 0, maxdet = 20;
     float conf = 0.25f, iou = 0.45f;
+    QuantMode quant = QuantMode::None;
     bool dump_graph = false, quiet = false, compare = false, fp16 = false, avx512 = true, avx512_explicit = false,
          list_devices = false, list_backends = false;
 
@@ -85,6 +89,12 @@ static int run(int argc, char** argv) {
         else if (a == "--quiet") quiet = true;
         else if (a == "--compare") compare = true;
         else if (a == "--fp16") fp16 = true;
+        else if (a == "--quant") {
+            const std::string q = next("--quant");
+            if (q == "none") quant = QuantMode::None;
+            else if (q == "w8a8") quant = QuantMode::W8A8;
+            else fail("unknown --quant mode '" + q + "' (available: none, w8a8)");
+        }
         else if (a == "--cpu") cpu_name = next("--cpu");
         else if (a == "--avx512") {
             avx512 = next("--avx512") != "0";
@@ -192,8 +202,10 @@ static int run(int argc, char** argv) {
         so.backend = backend_name;
         so.threads = threads;
         so.fp16 = fp16;
+        so.quant = quant;
         so.device = vk_dev;
-        so.cpu_target = (backend_name == "cpu") ? cpu_target : -1;
+        so.cpu_target = (backend_name == "cpu" || backend_name == "cpu8" ||
+                         backend_name == "cpu-int8" || backend_name == "int8") ? cpu_target : -1;
         so.dump_graph = dump_graph;
         so.request_timings = topk > 0;
         const auto t_load0 = std::chrono::high_resolution_clock::now();

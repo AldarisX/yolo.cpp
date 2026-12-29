@@ -12,6 +12,10 @@
 
 namespace yolo {
 
+// Activation/weight quantisation selector.  W8A8 selects the dynamic int8 convolution path
+// on CPU8 and Vulkan; it is backend capability-gated and never silently falls back to float.
+enum class QuantMode { None, W8A8 };
+
 // ---------------------------------------------------------------- backend
 //
 // A backend is the whole execution side of the IR, not an operator table: prepare() may
@@ -66,6 +70,7 @@ struct BackendOptions {
     int device = -1;       // GPU index; -1 = auto. Ignored by CPU-only backends.
     int cpu_target = -1;   // CPU ISA target: -1=auto, 0=AVX-512, 1=AVX2, 2=SSE4.2
     bool fp16 = false;     // AArch64 CPU fp16 storage (other CPU paths ignore it)
+    QuantMode quant = QuantMode::None;  // W8A8 enables the protected-head policy on CPU8
 };
 
 struct BackendDescriptor {
@@ -93,6 +98,7 @@ BackendRegistry& backend_registry();
 
 // Implemented by each backend in its own translation unit.
 void register_cpu_backend(BackendRegistry& registry);
+void register_cpu_int8_backend(BackendRegistry& registry);
 void register_onednn_backend(BackendRegistry& registry);
 void register_hip_backend(BackendRegistry& registry);
 void register_vulkan_backend(BackendRegistry& registry);

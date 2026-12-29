@@ -18,7 +18,18 @@ std::unique_ptr<Session> Session::open(const std::string& model_path, const Sess
     bo.device = options.device;
     bo.cpu_target = options.cpu_target;
     bo.fp16 = options.fp16;
-    s->backend_ = backend_registry().create(options.backend, bo);
+    bo.quant = options.quant;
+    std::string backend_name = options.backend;
+    if (options.quant == QuantMode::W8A8) {
+        const BackendDescriptor* desc = backend_registry().find(backend_name);
+        if (!desc || (desc->name != "cpu" && desc->name != "cpu8" && desc->name != "vulkan"))
+            fail("W8A8 is available only on the experimental CPU int8 backend (cpu/cpu8) and the "
+                 "Vulkan backend; requested backend: " + backend_name);
+        if (desc->name != "vulkan") backend_name = "cpu8";
+    } else if (options.quant != QuantMode::None) {
+        fail("unknown quantisation mode");
+    }
+    s->backend_ = backend_registry().create(backend_name, bo);
     s->backend_->request_timings(options.request_timings);
     s->backend_->prepare(s->model_);
     return s;

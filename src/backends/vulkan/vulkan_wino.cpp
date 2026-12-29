@@ -53,6 +53,7 @@ void VkBackend::build_wino_plan(Model& m) {
     size_t max_v = 0, max_m = 0;
     int selected = 0;
     for (size_t ni = 0; ni < m.g.nodes.size(); ni++) {
+        if (ni < i8c_.size() && i8c_[ni].on) continue;
         const Node& nd = m.g.nodes[ni];
         if (nd.op != Op::Conv || nd.in.size() < 3 || nd.out.empty()) continue;
         const ConvAttrs a = nd.conv;

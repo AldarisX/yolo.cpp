@@ -1,0 +1,45 @@
+// pack_quantize_i8.comp - dynamic UINT8 activation quantisation from the engine's
+// contiguous NCHW storage into packed NHWC words (four consecutive channels per uint).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "fp16_rne.glsl"
+#if USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define SRC float16_t
+#else
+#define SRC float
+#endif
+
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC { int v[8]; } pc;
+layout(binding = 0, std430) readonly buffer SX { SRC x[]; };
+layout(binding = 1, std430) readonly buffer SQ { uvec4 q; };
+layout(binding = 2, std430) writeonly buffer SY { uint y[]; };
+
+#define P_H     pc.v[0]
+#define P_W     pc.v[1]
+#define P_C     pc.v[2]
+#define P_C4    pc.v[3]
+#define P_OFF   pc.v[4]
+#define P_WORDS pc.v[5]
+
+void main() {
+    const int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= P_WORDS) return;
+    const int c4 = idx % P_C4;
+    const int pixel = idx / P_C4;
+    const int c = c4 * 4;
+    const float inv = uintBitsToFloat(q.y);
+    const float zp = float(int(q.z));
+    const int plane = P_H * P_W;
+    uint word = 0u;
+    for (int j = 0; j < 4; j++) {
+        if (c + j < P_C) {
+            const float v = float(x[P_OFF + (c + j) * plane + pixel]);
+            const int qi = clamp(int(roundEven(v * inv + zp)), 0, 255);
+            word |= uint(qi) << uint(j * 8);
+        }
+    }
+    y[idx] = word;
+}

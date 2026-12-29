@@ -170,15 +170,17 @@ CpuFeatures cpu_detect_features() {
     const bool ymm_ok = osxsave && ((xcr0 & 0x6) == 0x6);   // XMM + YMM state
     const bool zmm_ok = osxsave && ((xcr0 & 0xE6) == 0xE6); // + opmask + ZMM state
 
-    bool avx2 = false, avx512f = false, avx512bw = false;
+    bool avx2 = false, avx512f = false, avx512bw = false, avx512vnni = false;
     if (max_leaf >= 7 && avx && ymm_ok) {
         cpuid_query(regs, 7, 0);
         avx2 = (regs[1] & (1 << 5)) != 0;
         avx512f = (regs[1] & (1 << 16)) != 0 && zmm_ok;
         avx512bw = (regs[1] & (1 << 30)) != 0 && avx512f;
+        avx512vnni = (regs[2] & (1 << 11)) != 0 && avx512f;  // CPUID.7.0:ECX.AVX512_VNNI
     }
     info.avx2 = info.sse42 && avx && fma && ymm_ok && avx2;
     info.avx512 = info.avx2 && avx512f && avx512bw;
+    info.avx512vnni = info.avx512 && avx512vnni;
 #elif YOLO_ARM64_CPU
     // The AArch64 build targets Armv8.2-A + FEAT_FP16 (minimum Cortex-A55), so NEON/ASIMD and
     // FP16 vector arithmetic are guaranteed by the build target rather than detected at runtime.

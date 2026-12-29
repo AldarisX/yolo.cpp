@@ -76,15 +76,39 @@ int default_cpu_threads() {
 
 }  // namespace
 
-CpuBackend::CpuBackend(int threads, int cpu_target) : kernels_(&cpu_select_kernels(cpu_target)),
-          pool_(std::make_unique<Pool>(threads > 0 ? threads : default_cpu_threads())) {}
+CpuBackend::CpuBackend(int threads, int cpu_target, bool int8, bool protect_sensitive)
+    : kernels_(&cpu_select_kernels(cpu_target)),
+      pool_(std::make_unique<Pool>([&] {
+          int n = threads > 0 ? threads : default_cpu_threads();
+          // The int8 path fans out into several small phases per convolution; on many-core
+          // CPUs more than eight workers costs more in pool synchronisation than it saves.
+          if (int8 && threads <= 0 && n > 8) n = 8;
+          return n;
+      }())),
+      int8_(int8), protect_sensitive_(protect_sensitive), requested_threads_(threads) {
+    int8_avx2_ = int8_ && (std::strcmp(kernels_->name, "avx2") == 0 ||
+                           std::strcmp(kernels_->name, "avx512") == 0);
+    int8_vnni_ = int8_ && std::strcmp(kernels_->name, "avx512") == 0 &&
+                 cpu_detect_features().avx512vnni;
+}
 
 const char* CpuBackend::name() const { return name_.c_str(); }
 
 void CpuBackend::prepare(Model& m) {
         model_ = &m;
+        if (int8_ && requested_threads_ <= 0) {
+            size_t weights = 0;
+            for (const Tensor& t : m.tensors)
+                if (t.kind == TensorKind::Weight) weights += t.host.size();
+            // Small detectors are synchronisation-bound and prefer eight workers; medium
+            // and large detectors are compute-bound and scale to all physical cores.
+            const int want = (weights <= 12000000 && default_cpu_threads() > 8) ? 8 : default_cpu_threads();
+            if ((int)pool_->size() != want) pool_ = std::make_unique<Pool>(want);
+        }
         hints_ = plan_concat_sink(m, m.layer_out);
-        name_ = std::string("cpu (") + kernels_->name + ", " + cpu_isa_report() + ", fp32)";
+        name_ = int8_ ? std::string("cpu8 (") + kernels_->name + ", " + cpu_isa_report() +
+                            ", int8 conv + dynamic act, fp32 boundaries)"
+                      : std::string("cpu (") + kernels_->name + ", " + cpu_isa_report() + ", fp32)";
         if (getenv("YOLO_INFO")) fprintf(stderr, "cpu isa: %s -> kernels: %s\n", cpu_isa_report().c_str(), kernels_->name);
         if (m.meta.fp16)
             fprintf(stderr, "note: cpu backend has no fp16 storage; running fp32 (--fp16 is for onednn/hip/vulkan)\n");
@@ -145,7 +169,8 @@ void CpuBackend::prepare(Model& m) {
                 fprintf(stderr, "padded input: %.1f MB%s\n", (double)xp_.size() * sizeof(float) / 1048576.0,
                         xp_valid ? "" : " (too large, im2col stays scalar)");
         }
-        prepare_winograd(m);
+        if (int8_) prepare_cpu_int8(m);
+        else prepare_winograd(m);
     }
 
 void CpuBackend::set_input(int tid, const float* data) {

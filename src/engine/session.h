@@ -12,6 +12,7 @@ struct SessionOptions {
     std::string backend = "cpu";
     int threads = 0;
     bool fp16 = false;
+    QuantMode quant = QuantMode::None;
     int device = -1;        // Vulkan device index (-1 = auto)
     int cpu_target = -1;    // CPU ISA target: -1=auto, 0=AVX-512, 1=AVX2, 2=SSE4.2
     bool dump_graph = false;

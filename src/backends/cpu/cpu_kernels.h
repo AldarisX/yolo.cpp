@@ -125,6 +125,7 @@ struct CpuFeatures {
     bool sse42 = false;
     bool avx2 = false;
     bool avx512 = false;
+    bool avx512vnni = false;
     bool neon = false;
     bool fp16 = false;
 };

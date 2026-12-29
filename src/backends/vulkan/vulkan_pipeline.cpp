@@ -35,6 +35,20 @@ Blob shader_blob(ShId id, bool f16) {
             return Blob{spv::conv_wino_out_f16, spv::conv_wino_out_f16_size};
         case S_CONV_WINO_OUT23:
             return Blob{spv::conv_wino_out23_f16, spv::conv_wino_out23_f16_size};
+        case S_QUANT_RANGE:
+            return f16 ? Blob{spv::range_i8_f16, spv::range_i8_f16_size}
+                       : Blob{spv::range_i8_f32, spv::range_i8_f32_size};
+        case S_QUANT_FINALIZE:
+            return Blob{spv::range_finalize_i8, spv::range_finalize_i8_size};
+        case S_QUANT_PACK:
+            return f16 ? Blob{spv::pack_quantize_i8_f16, spv::pack_quantize_i8_f16_size}
+                       : Blob{spv::pack_quantize_i8_f32, spv::pack_quantize_i8_f32_size};
+        case S_CONV_I8:
+            return f16 ? Blob{spv::conv_i8_f16, spv::conv_i8_f16_size}
+                       : Blob{spv::conv_i8_f32, spv::conv_i8_f32_size};
+        case S_CONV_I8_SLOW:
+            return f16 ? Blob{spv::conv_i8_slow_f16, spv::conv_i8_slow_f16_size}
+                       : Blob{spv::conv_i8_slow_f32, spv::conv_i8_slow_f32_size};
         case S_CONV_SIMT:
             return f16 ? Blob{spv::conv_gemm_simt_f16, spv::conv_gemm_simt_f16_size}
                        : Blob{spv::conv_gemm_simt_f32, spv::conv_gemm_simt_f32_size};
@@ -380,6 +394,11 @@ const char* shader_name(ShId id) {
         case S_CONV_WINO_OUT23: return "conv_wino_out23";
         case S_CONV_SIMT_NOGATHER: return "conv_gemm_simt_nogather";
         case S_CONV_SIMT_NOBSTAGE: return "conv_gemm_simt_nobstage";
+        case S_QUANT_RANGE: return "range_i8";
+        case S_QUANT_FINALIZE: return "range_finalize_i8";
+        case S_QUANT_PACK: return "pack_quantize_i8";
+        case S_CONV_I8: return "conv_i8";
+        case S_CONV_I8_SLOW: return "conv_i8_slow";
         case S_ELEM1: return "elem1";
         case S_ELEM2: return "elem2";
         case S_ELEM2_128: return "elem2_128";

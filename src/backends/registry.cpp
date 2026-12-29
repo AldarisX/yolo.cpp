@@ -69,6 +69,9 @@ static void register_builtin_backends(BackendRegistry& reg) {
 #ifdef YOLO_ONEDNN
     register_onednn_backend(reg);
 #endif
+#ifdef YOLO_HAS_CPU_INT8
+    register_cpu_int8_backend(reg);
+#endif
 #ifdef YOLO_HIP
     register_hip_backend(reg);
 #endif

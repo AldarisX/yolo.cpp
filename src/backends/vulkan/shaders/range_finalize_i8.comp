@@ -1,0 +1,42 @@
+// range_finalize_i8.comp - reduce block partials and produce the dynamic affine UINT8
+// parameters.  The arithmetic mirrors the CPU W8A8 path: the range includes zero, a
+// degenerate range uses scale 1, and the zero point is rounded away from zero and clamped.
+#version 460
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC { int v[4]; } pc;
+layout(binding = 0, std430) readonly buffer SPART { float part[]; };
+layout(binding = 1, std430) writeonly buffer SQ { uvec4 q; };
+
+shared float smn[256];
+shared float smx[256];
+
+void main() {
+    const int n = pc.v[0];
+    const int tid = int(gl_LocalInvocationIndex);
+    float mn = 3.402823466e+38F;
+    float mx = -3.402823466e+38F;
+    for (int i = tid; i < n; i += 256) {
+        mn = min(mn, part[i * 2 + 0]);
+        mx = max(mx, part[i * 2 + 1]);
+    }
+    smn[tid] = mn;
+    smx[tid] = mx;
+    barrier();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            smn[tid] = min(smn[tid], smn[tid + s]);
+            smx[tid] = max(smx[tid], smx[tid + s]);
+        }
+        barrier();
+    }
+    if (tid == 0) {
+        const float lo = min(0.0, smn[0]);
+        const float hi = max(0.0, smx[0]);
+        float scale = (hi - lo) / 255.0;
+        if (!(scale > 1e-20)) scale = 1.0;
+        const float inv = 1.0 / scale;
+        int zp = int(floor(-lo * inv + 0.5));
+        zp = clamp(zp, 0, 255);
+        q = uvec4(floatBitsToUint(scale), floatBitsToUint(inv), uint(zp), 0u);
+    }
+}

@@ -244,6 +244,13 @@ enum ShId {
     S_CONV_WINO_GEMM_CM16,
     S_CONV_WINO_OUT,
     S_CONV_WINO_OUT23,
+    // Dynamic W8A8: range reduction, affine-parameter finalisation, NCHW->packed-U8
+    // conversion and the implicit-GEMM integer convolution.
+    S_QUANT_RANGE,
+    S_QUANT_FINALIZE,
+    S_QUANT_PACK,
+    S_CONV_I8,
+    S_CONV_I8_SLOW,
     S_COUNT
 };
 
@@ -266,6 +273,11 @@ struct Probe {
     bool coopmat = false, cm_f32acc = false, cm_f16acc = false;
     bool cm_f32acc8 = false;  // 8x8x16 f16 inputs, f32 accumulator (Intel Xe)
     bool f16 = false, s16 = false, rotate = false, memprio = false;
+    // Vulkan 1.3 shader integer dot product.  The packed 4x8 mixed-signedness form is what
+    // the int8 convolution uses; dot_i8 is the portable integer fallback when acceleration
+    // is not advertised.
+    bool dot = false, dot_accel_i8 = false;
+    bool i8 = false;  // shaderInt8, needed by the explicit 8-bit vector dot variant
     bool subgroup_size_control = false, compute_full_subgroups = false;
     bool subgroup_arithmetic = false;
     uint32_t min_subgroup = 0, max_subgroup = 0;

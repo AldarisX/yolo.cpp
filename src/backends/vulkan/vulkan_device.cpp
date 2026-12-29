@@ -19,6 +19,8 @@ void probe_device(VkInstance inst, VkPhysicalDevice pd, Probe& p) {
 
     VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceShaderFloat16Int8Features sf16{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
     VkPhysicalDeviceShaderSubgroupRotateFeatures rot{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES};
@@ -30,10 +32,16 @@ void probe_device(VkInstance inst, VkPhysicalDevice pd, Probe& p) {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT};
     VkPhysicalDeviceFloatControlsProperties fc{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES};
+    VkPhysicalDeviceShaderIntegerDotProductFeatures idf{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES};
+    VkPhysicalDeviceShaderIntegerDotProductProperties idp{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES};
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     f2.pNext = &f11;
     f11.pNext = &f12;
-    f12.pNext = &cm;
+    f12.pNext = &sf16;
+    sf16.pNext = &idf;
+    idf.pNext = &cm;
     cm.pNext = &rot;
     rot.pNext = &mp;
     mp.pNext = &ssf;
@@ -42,6 +50,7 @@ void probe_device(VkInstance inst, VkPhysicalDevice pd, Probe& p) {
     p2.pNext = &sg;
     sg.pNext = &ssp;
     ssp.pNext = &fc;
+    fc.pNext = &idp;
     vkGetPhysicalDeviceProperties2(pd, &p2);
 
     p.subgroup = sg.subgroupSize;
@@ -50,6 +59,9 @@ void probe_device(VkInstance inst, VkPhysicalDevice pd, Probe& p) {
     p.ext_memprio = ext_present(pd, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
     p.ext_subgroup_size = ext_present(pd, "VK_EXT_subgroup_size_control");
     p.f16 = f12.shaderFloat16 != 0;
+    p.dot = idf.shaderIntegerDotProduct != 0;
+    p.i8 = sf16.shaderInt8 != 0;
+    p.dot_accel_i8 = idp.integerDotProduct4x8BitPackedMixedSignednessAccelerated != 0;
     p.s16 = f11.storageBuffer16BitAccess != 0;
     p.memmodel = f12.vulkanMemoryModel != 0;
     p.device_scope = f12.vulkanMemoryModelDeviceScope != 0;
@@ -191,7 +203,7 @@ static std::vector<VulkanDeviceInfo> vulkan_devices() {
 }
 
 static std::unique_ptr<Backend> create_vulkan_backend(const BackendOptions& o) {
-    return std::unique_ptr<Backend>(new VkBackend(o.device));
+    return std::unique_ptr<Backend>(new VkBackend(o.device, o.quant));
 }
 
 static std::vector<DeviceInfo> list_vulkan_devices() {

@@ -14,6 +14,10 @@
 namespace yolo {
 
 void VkBackend::lower_conv(const Node& nd, int ni) {
+    if (ni >= 0 && (size_t)ni < i8c_.size() && i8c_[(size_t)ni].on) {
+        lower_conv_i8(nd, ni);
+        return;
+    }
     const TensorDesc in = D(nd.in[0]), od = D(nd.out[0]);
     const ConvAttrs a = nd.conv;
     const int M = od.h * od.w;
@@ -489,6 +493,7 @@ void VkBackend::upload_weights() {
         if (!wino_info_.empty() && wino_info_[ni].t > 0) upload_wino_weight(nd, (int)ni);
 
     }
+    pack_int8_weights();
     stage_submit();
 }
 

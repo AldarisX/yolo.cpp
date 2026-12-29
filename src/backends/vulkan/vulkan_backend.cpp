@@ -103,7 +103,9 @@ void VkBackend::build_commands() {
 // ---------------------------------------------------------------- prepare
 void VkBackend::prepare(Model& m) {
     model_ = &m;
-    hints_ = plan_concat_sink(m, m.layer_out);
+    // A quantised activation must come from one materialised buffer.  Concat sinking writes
+    // channels into a shared target without a per-tensor copy, so disable it for W8A8.
+    hints_ = quant_ == QuantMode::W8A8 ? PlanHints{} : plan_concat_sink(m, m.layer_out);
     want_time_ = want_time_ || getenv("YOLO_VK_TIME") != nullptr;
 
     create_device();
@@ -204,6 +206,10 @@ void VkBackend::prepare(Model& m) {
         fprintf(stderr, "note: %s lacks 16-bit storage; --fp16 ignored, running fp32\n", probe_.props.deviceName);
     create_cmd();
     create_layouts();
+    // Views depend only on the graph.  Build them before arena planning so W8A8 can decide
+    // which logical tensors are directly quantisable and size their buffers.
+    build_views();
+    plan_int8(m);
     if (fp16_) fp16_native_rne_ = true;  // optimistic: probe corrects RTZ devices below
     // KHR cooperative-matrix remains an explicit opt-in: its win is highly shape and
     // driver dependent, and on the current RTX target it is slower than the tuned SIMT
@@ -323,6 +329,7 @@ void VkBackend::prepare(Model& m) {
         max_single = std::max(max_single, std::max(wbytes, std::max(kbytes, wino_bytes)));
         weight_bytes += wbytes + kbytes + wino_bytes;
     }
+    allocate_int8();
 
     // ---- one device-local allocation for everything
     // On UMA/integrated devices, prefer a coherent device-local memory type that the CPU can
@@ -388,7 +395,6 @@ void VkBackend::prepare(Model& m) {
     pci.poolSizeCount = 1;
     pci.pPoolSizes = &ps;
     VK_CHECK(vkCreateDescriptorPool(dev_, &pci, nullptr, &dpool_));
-    build_views();
     build_concat_alias();  // before upload_weights: the koff tables depend on it
     build_add_fusion();
     build_reshape_views();

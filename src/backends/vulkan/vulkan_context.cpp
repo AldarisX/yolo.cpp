@@ -158,6 +158,12 @@ void VkBackend::create_device() {
     f12.shaderFloat16 = probe_.f16 ? VK_TRUE : VK_FALSE;
     f12.vulkanMemoryModel = probe_.memmodel ? VK_TRUE : VK_FALSE;
     f12.vulkanMemoryModelDeviceScope = probe_.device_scope ? VK_TRUE : VK_FALSE;
+    VkPhysicalDeviceShaderIntegerDotProductFeatures dotf{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES};
+    dotf.shaderIntegerDotProduct = probe_.dot ? VK_TRUE : VK_FALSE;
+    VkPhysicalDeviceShaderFloat16Int8Features sf16{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+    sf16.shaderInt8 = probe_.i8 ? VK_TRUE : VK_FALSE;
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
     cm.cooperativeMatrix = VK_TRUE;
     VkPhysicalDeviceShaderSubgroupRotateFeatures rot{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES};
@@ -187,8 +193,13 @@ void VkBackend::create_device() {
         cm.pNext = chain;
         chain = &cm;
     }
+    if (probe_.dot) {
+        dotf.pNext = chain;
+        chain = &dotf;
+    }
     f11.pNext = chain;
-    f12.pNext = &f11;
+    f12.pNext = &sf16;
+    sf16.pNext = &f11;
 
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     f2.pNext = &f12;
@@ -212,6 +223,7 @@ void VkBackend::create_device() {
         dci.ppEnabledExtensionNames = nullptr;
         dci.pNext = nullptr;
         required_subgroup_ = 0;
+        probe_.dot = probe_.dot_accel_i8 = probe_.i8 = false;
         r = vkCreateDevice(probe_.pd, &dci, nullptr, &dev_);
         if (r != VK_SUCCESS) fail(std::string("vulkan: vkCreateDevice -> ") + vk_str(r));
     }

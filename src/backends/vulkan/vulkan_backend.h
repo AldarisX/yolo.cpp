@@ -7,7 +7,7 @@ namespace yolo {
 
 class VkBackend : public Backend {
 public:
-    explicit VkBackend(int dev) : want_dev_(dev) {}
+    explicit VkBackend(int dev, QuantMode quant = QuantMode::None) : want_dev_(dev), quant_(quant) {}
     ~VkBackend() override { teardown(); }
 
     const char* name() const override { return name_.c_str(); }
@@ -41,6 +41,11 @@ private:
     void download(VkBuffer src, void* dst, VkDeviceSize bytes);
 
     void upload_weights();
+    void plan_int8(Model& m);
+    void allocate_int8();
+    void pack_int8_weights();
+    void lower_conv_i8(const Node& nd, int ni);
+    void ensure_quantized(int qidx);
     void build_wino_plan(Model& m);
     void upload_wino_weight(const Node& nd, int ni);
     void build_concat_alias();
@@ -63,6 +68,7 @@ private:
     int want_dev_ = -1;
     std::string name_ = "vulkan", info_;
     bool fp16_ = false;
+    QuantMode quant_ = QuantMode::None;
     bool fp16_native_rne_ = false;
     bool cm_conv_ = false;
     ShId cm_sh_ = S_CONV_CM;
@@ -163,6 +169,28 @@ private:
 
     std::map<int, VkPipeline> pipes_;
     std::map<int, VkBuffer> wt_, kof_;
+    // W8A8 (dynamic, calibration-free) state.  One entry per logical activation tensor
+    // consumed by an int8 convolution, plus one weight/meta pair per participating node.
+    struct I8Quant {
+        int tid = -1;
+        int h = 0, w = 0, c = 0, c4 = 0;
+        int64_t elems = 0;
+        int blocks = 0;
+        VkBuffer qact = VK_NULL_HANDLE;
+        VkBuffer partial = VK_NULL_HANDLE;
+        VkBuffer params = VK_NULL_HANDLE;
+        bool emitted = false;
+    };
+    struct I8Conv {
+        bool on = false;
+        int qidx = -1;
+        int oc_pad = 0;
+        VkBuffer weights = VK_NULL_HANDLE;
+        VkBuffer meta = VK_NULL_HANDLE;
+    };
+    std::vector<I8Quant> i8q_;
+    std::map<int, int> i8_qidx_;
+    std::vector<I8Conv> i8c_;
     struct WinoInfo {
         int t = 0;   // tiles = ceil(OH/k) * ceil(OW/k), k=2 for F(2,3), k=4 for F(4,3)
         int tx = 0;  // tiles along x

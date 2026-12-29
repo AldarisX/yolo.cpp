@@ -7,6 +7,9 @@ if(YOLO_ARCH_X86)
   target_sources(yolo_core PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/cpu_backend.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/cpu_conv.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/cpu_int8.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/cpu_int8_avx2.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/cpu_int8_avx512.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/cpu_ops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kernels/sse42.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kernels/avx2.cpp
@@ -18,16 +21,22 @@ if(YOLO_ARCH_X86)
   if(MSVC)
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/cpu_backend.cpp
                                 ${CMAKE_CURRENT_SOURCE_DIR}/cpu_conv.cpp
+                                ${CMAKE_CURRENT_SOURCE_DIR}/cpu_int8.cpp
                                 ${CMAKE_CURRENT_SOURCE_DIR}/cpu_ops.cpp
                                 PROPERTIES COMPILE_OPTIONS "/arch:SSE2")
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/kernels/sse42.cpp PROPERTIES COMPILE_OPTIONS "/arch:SSE4.2")
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/kernels/avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/cpu_int8_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/kernels/avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/cpu_int8_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
   else()
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/kernels/sse42.cpp PROPERTIES COMPILE_OPTIONS "-msse4.2")
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/kernels/avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/cpu_int8_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/kernels/avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mfma")
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/cpu_int8_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vnni")
   endif()
+  target_compile_definitions(yolo_core PRIVATE YOLO_HAS_CPU_INT8=1)
 
   if(BUILD_TESTING)
     add_executable(test_cpu_kernels

@@ -71,6 +71,10 @@ void VkBackend::build_add_fusion() {
 // That removes ~42 commands and their dependency points per yolov8n frame; on this GPU each of
 // those costs ~45 us of serialisation, i.e. ~1.9 ms of an 8.5 ms frame.
 void VkBackend::build_concat_alias() {
+    // W8A8 quantises each consumed tensor once into a compact NHWC buffer.  Channels read
+    // through the Concat arena alias or the virtual 2x upsample are not contiguous, so keep
+    // the materialised copies in that mode.
+    if (quant_ == QuantMode::W8A8) return;
     static const bool off = getenv("YOLO_VK_NO_CAT_ALIAS") != nullptr;
     if (off) return;
     Model& m = *model_;

@@ -70,6 +70,7 @@ build\Release\yolocpp.dll
 | `backend` | `"cpu"` | `"cpu"`、`"hip"`、`"vulkan"`、`"rknpu"`，或编译了 oneDNN 时的 `"onednn"`；`"vk"` / `"dnnl"` / `"rknn"` 是别名 |
 | `threads` | `0` | 内置 CPU：`0` 使用物理核心数（Windows/Linux；无法识别时回退逻辑处理器数），`>0` 指定线程数。oneDNN：`0` 使用运行时默认值，`>0` 设置 OpenMP 线程数；设置 `cpu_mask` 时按掩码位数覆盖。Vulkan/HIP/RKNPU 不使用该值 |
 | `fp16` | `False` | fp16 存储/计算开关；AArch64 内置 CPU 最低目标 Cortex-A55（Armv8.2-A + FEAT_FP16），默认 fp16 FMA 累加，`YOLO_CPU_F16_ACC=0` 回退 fp32 累加；x86 内置 CPU 会提示并回退 fp32；`backend="rknpu"` 时强制为 `True`（RK356x NPU 只有 FP16 计算路径） |
+| `quant` | `"none"` | `"w8a8"` 为实验性 INT8 功能，不建议使用；其他值会报错 |
 | `device` | `-1` | 绑定推理设备。内置 CPU：`-1=auto`，或 `list_devices(include_cpu=True)` 返回的目标索引/`DeviceInfo`；Vulkan：设备索引或 `DeviceInfo`；oneDNN/HIP/RKNPU 当前忽略此值。详见下文“设备选择” |
 | `cpu_mask` | `None` | 仅 oneDNN：`int` 或 hex/dec 字符串，临时设置 `YOLO_CPU_MASK`；后端创建时绑定进程亲和性（Windows）或调用线程亲和性（Linux），并按掩码位数覆盖 OpenMP 线程数 |
 

@@ -37,7 +37,10 @@ static void transpose_generic_fallback(const float* x, float* y, const int64_t d
 
 void CpuBackend::compute(Model& m, const Node& nd) {
         switch (nd.op) {
-            case Op::Conv: do_conv(m, nd); break;
+            case Op::Conv:
+                if (int8_ && qconv_.count(nd.in[1])) do_conv_cpu_int8(m, nd);
+                else do_conv(m, nd);
+                break;
             case Op::Silu: do_act(m, nd, 0); break;
             case Op::Sigmoid: do_act(m, nd, 1); break;
             case Op::Add: do_add(m, nd); break;

@@ -128,6 +128,8 @@ class _Api:
         lib.yolo_open_ex.restype = p
         lib.yolo_open_ex2.argtypes = [cp, cp, ctypes.c_int, ctypes.c_int, ctypes.c_int]
         lib.yolo_open_ex2.restype = p
+        lib.yolo_open_ex3.argtypes = [cp, cp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        lib.yolo_open_ex3.restype = p
         lib.yolo_list_devices.argtypes = [cp, ctypes.c_int]
         lib.yolo_list_devices.restype = ctypes.c_int
         lib.yolo_cpu_targets.argtypes = [cp, ctypes.c_int]
@@ -409,21 +411,25 @@ class YOLO:
 
     def __init__(self, model: str | os.PathLike, backend: str = "cpu", threads: int = 0,
                  fp16: bool = False, device: int | DeviceInfo = -1,
-                 cpu_mask: int | str | None = None):
+                 cpu_mask: int | str | None = None, quant: str = "none"):
         self.model_path = str(model)
         self.cpu_mask = cpu_mask
         self.threads = int(threads)
         self.fp16 = bool(fp16)
+        self.quant = str(quant).strip().lower()
+        if self.quant not in ("none", "w8a8"):
+            raise ValueError(f"unsupported quant mode: {quant!r}; use 'none' or 'w8a8'")
         self._lock = threading.Lock()  # one native handle cannot be entered by two threads
 
         backend_name = str(backend if backend is not None else "cpu").strip().lower()
-        backend_name = {"vk": "vulkan", "dnnl": "onednn", "rknn": "rknpu"}.get(backend_name, backend_name)
+        backend_name = {"vk": "vulkan", "dnnl": "onednn", "rknn": "rknpu",
+                        "cpu-int8": "cpu8", "int8": "cpu8"}.get(backend_name, backend_name)
         if backend_name in ("cuda", "ncnn"):
             raise ValueError(
                 f"backend {backend!r} is not supported by yolocpp; use backend='vulkan' or 'hip' "
                 "and select a target with yolocpp.list_devices()"
             )
-        if backend_name not in ("cpu", "vulkan", "hip", "onednn", "rknpu"):
+        if backend_name not in ("cpu", "cpu8", "vulkan", "hip", "onednn", "rknpu"):
             raise ValueError(f"unsupported backend: {backend!r}")
         if backend_name == "rknpu":
             # The RK356x NPU has no FP32 compute path: the backend always runs FP16.
@@ -457,8 +463,9 @@ class YOLO:
         try:
             # For Vulkan, device < 0 selects automatically.  For CPU, device is the ISA target
             # index from list_devices(include_cpu=True).
-            self._h = api.lib.yolo_open_ex2(self.model_path.encode(), self.backend.encode(),
-                                            self.threads, int(self.fp16), device_index)
+            self._h = api.lib.yolo_open_ex3(self.model_path.encode(), self.backend.encode(),
+                                            self.threads, int(self.fp16), device_index,
+                                            1 if self.quant == "w8a8" else 0)
         finally:
             if cpu_mask is not None:
                 if old_mask is None:

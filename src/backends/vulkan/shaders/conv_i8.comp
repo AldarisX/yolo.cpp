@@ -1,0 +1,179 @@
+// conv_i8.comp - UINT8 activation x INT8 weight implicit-GEMM convolution.
+//
+// One workgroup computes 64 output positions x 64 output channels with 256 threads.
+// Activations are packed NHWC words (four consecutive input channels) and weights are
+// packed [tap][channel_group][output_channel] words.  The integer dot products accumulate
+// in INT32; zero-point compensation, both scales, bias, SiLU and the optional residual are
+// applied in FP32 before storing in the selected FP16/FP32 output format.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "fp16_rne.glsl"
+#if USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define OUT float16_t
+#define OUT_RNE(v) OUT(f16_rne(v))
+#else
+#define OUT float
+#define OUT_RNE(v) float(v)
+#endif
+#ifndef USE_I8_DOT
+#define USE_I8_DOT 0
+#endif
+#if USE_I8_DOT
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+// SPV_KHR_shader_integer_dot_product: signed 8-bit weights x unsigned 8-bit activations.
+spirv_instruction(capabilities = [39, 6016, 6019], id = 4452)
+int sudot_i8(i8vec4 a, u8vec4 b);
+#endif
+
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC { int v[32]; } pc;
+layout(binding = 0, std430) readonly buffer SX { uint x[]; };      // packed U8 NHWC
+layout(binding = 1, std430) readonly buffer SW { uint w[]; };      // [tap][c4][oc_pad]
+layout(binding = 2, std430) writeonly buffer SY { OUT y[]; };
+layout(binding = 3, std430) readonly buffer SM { uvec4 meta[]; };  // scale,bias,sum,pad
+layout(binding = 4, std430) readonly buffer SQ { uvec4 qp; };       // scale,inv,zp,pad
+layout(binding = 5, std430) readonly buffer SR { OUT r[]; };
+
+#define P_IH    pc.v[0]
+#define P_IW    pc.v[1]
+#define P_OH    pc.v[2]
+#define P_OW    pc.v[3]
+#define P_OC    pc.v[4]
+#define P_IC    pc.v[5]
+#define P_C4    pc.v[6]
+#define P_TX    pc.v[7]
+#define P_TY    pc.v[8]
+#define P_M     pc.v[9]
+#define P_ACT   pc.v[10]
+#define P_YOFF  pc.v[11]
+#define P_SH    pc.v[12]
+#define P_SW    pc.v[13]
+#define P_PH    pc.v[14]
+#define P_PW    pc.v[15]
+#define P_ROFF  pc.v[16]
+#define P_OCPAD pc.v[17]
+
+const int TM = 64;
+const int TN = 64;
+const int KW = 8;  // eight packed words = 32 input channels per K block
+
+shared uint sA[KW][TM];
+shared uint sB[KW][TN];
+shared int sRy[TM];
+shared int sRx[TM];
+
+#if USE_I8_DOT
+int dot4_i8(uint a, uint b) {
+    const i8vec4 w = i8vec4(int8_t(b), int8_t(b >> 8), int8_t(b >> 16), int8_t(b >> 24));
+    const u8vec4 q = u8vec4(uint8_t(a), uint8_t(a >> 8), uint8_t(a >> 16), uint8_t(a >> 24));
+    return sudot_i8(w, q);
+}
+#else
+// Portable integer path for devices without packed dot-product acceleration.  The values
+// and the INT32 accumulation are still exactly W8A8.
+int dot4_i8(uint a, uint b) {
+    int s0 = int((b >> 0) & 255u); s0 = s0 >= 128 ? s0 - 256 : s0;
+    int s1 = int((b >> 8) & 255u); s1 = s1 >= 128 ? s1 - 256 : s1;
+    int s2 = int((b >> 16) & 255u); s2 = s2 >= 128 ? s2 - 256 : s2;
+    int s3 = int((b >> 24) & 255u); s3 = s3 >= 128 ? s3 - 256 : s3;
+    return int(a & 255u) * s0 + int((a >> 8) & 255u) * s1 +
+           int((a >> 16) & 255u) * s2 + int((a >> 24) & 255u) * s3;
+}
+#endif
+
+void main() {
+    const int tid = int(gl_LocalInvocationIndex);
+    const int tile = int(gl_WorkGroupID.x);
+    const int tx = tile % P_TX;
+    const int ty = tile / P_TX;
+    if (ty >= P_TY) return;
+    const int m0 = tx * TM;
+    const int n0 = ty * TN;
+    const int qx = tid & 15;
+    const int qy = tid >> 4;
+    const int p_lo = qx * 4;
+    const int n_lo = qy * 4;
+    const int zp = int(qp.z);
+    const uint zp_word = uint(zp) * 0x01010101u;
+    const float ascale = uintBitsToFloat(qp.x);
+
+    if (tid < TM) {
+        const int mm = min(m0 + tid, max(P_M - 1, 0));
+        const int oy = mm / P_OW;
+        const int ox = mm - oy * P_OW;
+        sRy[tid] = oy * P_SH - P_PH;
+        sRx[tid] = ox * P_SW - P_PW;
+    }
+    barrier();
+
+    int acc[4][4];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) acc[i][j] = 0;
+
+    for (int tap = 0; tap < 9; tap++) {
+        const int ky = tap / 3;
+        const int kx = tap - ky * 3;
+        for (int cbase = 0; cbase < P_C4; cbase += KW) {
+            const int nkw = min(KW, P_C4 - cbase);
+            // A: one packed word per output position and channel group.
+            for (int idx = tid; idx < KW * TM; idx += 256) {
+                const int kw = idx / TM;
+                const int p = idx - kw * TM;
+                uint av = zp_word;
+                const int m = m0 + p;
+                if (kw < nkw && p < TM && m < P_M) {
+                    const int iy = sRy[p] + ky;
+                    const int ix = sRx[p] + kx;
+                    if (iy >= 0 && iy < P_IH && ix >= 0 && ix < P_IW)
+                        av = x[(iy * P_IW + ix) * P_C4 + (cbase + kw)];
+                }
+                sA[kw][p] = av;
+            }
+            // B: [output channel] within each packed K word.
+            for (int idx = tid; idx < KW * TN; idx += 256) {
+                const int kw = idx / TN;
+                const int ol = idx - kw * TN;
+                const int gn = n0 + ol;
+                uint bv = 0u;
+                if (kw < nkw && gn < P_OC)
+                    bv = w[((tap * P_C4 + (cbase + kw)) * P_OCPAD) + gn];
+                sB[kw][ol] = bv;
+            }
+            barrier();
+            for (int kw = 0; kw < nkw; kw++) {
+                const uint wa0 = sB[kw][n_lo + 0];
+                const uint wa1 = sB[kw][n_lo + 1];
+                const uint wa2 = sB[kw][n_lo + 2];
+                const uint wa3 = sB[kw][n_lo + 3];
+                for (int i = 0; i < 4; i++) {
+                    const uint av = sA[kw][p_lo + i];
+                    acc[i][0] = dot4_i8(av, wa0) + acc[i][0];
+                    acc[i][1] = dot4_i8(av, wa1) + acc[i][1];
+                    acc[i][2] = dot4_i8(av, wa2) + acc[i][2];
+                    acc[i][3] = dot4_i8(av, wa3) + acc[i][3];
+                }
+            }
+            barrier();
+        }
+    }
+
+    for (int j = 0; j < 4; j++) {
+        const int oc = n0 + n_lo + j;
+        if (oc >= P_OC) continue;
+        const uvec4 md = meta[oc];
+        const float ws = uintBitsToFloat(md.x);
+        const float bv = uintBitsToFloat(md.y);
+        const int wsum = int(md.z);
+        for (int i = 0; i < 4; i++) {
+            const int m = m0 + p_lo + i;
+            if (m >= P_M) continue;
+            float v = (float(acc[i][j]) - float(zp * wsum)) * ws * ascale + bv;
+            if (P_ACT != 0) v = v / (1.0 + exp(-v));
+            if (P_ROFF >= 0) v += float(r[P_ROFF + oc * P_M + m]);
+            y[P_YOFF + oc * P_M + m] = OUT_RNE(v);
+        }
+    }
+}

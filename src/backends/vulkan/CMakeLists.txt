@@ -38,7 +38,8 @@ if(YOLO_HAS_VULKAN)
 
   # shaders built for both storage widths, plus the cooperative-matrix variant (fp16 only)
   set(YOLO_VK_PAIRED_SHADERS
-      conv_gemm_simt conv_dw conv_dw_k3s1 elem1 elem2 maxpool upsample copy_blk transpose softmax matmul)
+      conv_gemm_simt conv_dw conv_dw_k3s1 elem1 elem2 maxpool upsample copy_blk transpose softmax matmul
+      range_i8 pack_quantize_i8)
   set(YOLO_SPV_FILES "")
   foreach(shader ${YOLO_VK_PAIRED_SHADERS})
     foreach(fp16 0 1)
@@ -54,6 +55,36 @@ if(YOLO_HAS_VULKAN)
                 -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/${shader}.comp"
         DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/${shader}.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
         COMMENT "glslc ${shader} (USE_FP16=${fp16})"
+        VERBATIM)
+      list(APPEND YOLO_SPV_FILES "${spv}")
+    endforeach()
+  endforeach()
+  add_custom_command(
+    OUTPUT "${YOLO_SPV_DIR}/range_finalize_i8.spv"
+    COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O
+            -o "${YOLO_SPV_DIR}/range_finalize_i8.spv"
+            "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/range_finalize_i8.comp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/range_finalize_i8.comp"
+    COMMENT "glslc range_finalize_i8"
+    VERBATIM)
+  list(APPEND YOLO_SPV_FILES "${YOLO_SPV_DIR}/range_finalize_i8.spv")
+  # Integer convolution: accelerated packed-dot variant plus the portable integer fallback.
+  foreach(spec IN ITEMS "conv_i8;1" "conv_i8_slow;0")
+    list(GET spec 0 i8tag)
+    list(GET spec 1 i8dot)
+    foreach(fp16 0 1)
+      if(fp16)
+        set(sfx "f16")
+      else()
+        set(sfx "f32")
+      endif()
+      set(spv "${YOLO_SPV_DIR}/${i8tag}_${sfx}.spv")
+      add_custom_command(
+        OUTPUT "${spv}"
+        COMMAND "${YOLO_GLSLC}" --target-env=vulkan1.3 -O "-DUSE_FP16=${fp16}" "-DUSE_I8_DOT=${i8dot}"
+                -o "${spv}" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_i8.comp"
+        DEPENDS "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/conv_i8.comp" "${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/fp16_rne.glsl"
+        COMMENT "glslc ${i8tag} (USE_FP16=${fp16}, USE_I8_DOT=${i8dot})"
         VERBATIM)
       list(APPEND YOLO_SPV_FILES "${spv}")
     endforeach()
@@ -785,7 +816,7 @@ if(YOLO_HAS_VULKAN)
     COMMENT "embedding SPIR-V blobs into spv_shaders.h"
     VERBATIM)
 
-  list(APPEND YOLO_VK_SOURCES src/backends/vulkan/vulkan_backend.cpp src/backends/vulkan/vulkan_device.cpp src/backends/vulkan/vulkan_context.cpp src/backends/vulkan/vulkan_pipeline.cpp src/backends/vulkan/vulkan_plan.cpp src/backends/vulkan/vulkan_conv.cpp src/backends/vulkan/vulkan_wino.cpp src/backends/vulkan/vulkan_ops.cpp src/backends/vulkan/vulkan_exec.cpp "${YOLO_VK_HEADER}")
+  list(APPEND YOLO_VK_SOURCES src/backends/vulkan/vulkan_backend.cpp src/backends/vulkan/vulkan_device.cpp src/backends/vulkan/vulkan_context.cpp src/backends/vulkan/vulkan_pipeline.cpp src/backends/vulkan/vulkan_plan.cpp src/backends/vulkan/vulkan_conv.cpp src/backends/vulkan/vulkan_wino.cpp src/backends/vulkan/vulkan_ops.cpp src/backends/vulkan/vulkan_exec.cpp src/backends/vulkan/vulkan_i8.cpp "${YOLO_VK_HEADER}")
 endif()
 
 
@@ -794,7 +825,8 @@ set(_yolo_vk_files
   ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_context.cpp ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_pipeline.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_plan.cpp ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_conv.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_wino.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_ops.cpp ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_exec.cpp)
+  ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_ops.cpp ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_exec.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_i8.cpp)
 # The glslc rules and gen_spv_header custom command live in this subdirectory; attach them
 # to an explicit target so yolo_core (defined in the parent directory) waits for the
 # generated header before compiling any Vulkan source.

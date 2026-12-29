@@ -72,7 +72,8 @@ YOLO_API int yolo_cpu_targets(char* buf, int buflen) {
 // For backend="cpu", device selects the CPU target: -1=auto, otherwise an index from
 // yolo_cpu_targets() (x86: 0=AVX-512, 1=AVX2, 2=SSE4.2; AArch64: 0=NEON). fp16 selects the
 // fp16-storage CPU path on AArch64.
-YOLO_API void* yolo_open_ex2(const char* model_path, const char* backend, int threads, int fp16, int device) {
+YOLO_API void* yolo_open_ex3(const char* model_path, const char* backend, int threads, int fp16, int device,
+                             int quant) {
     g_error.clear();
     Handle* h = nullptr;
     try {
@@ -81,7 +82,11 @@ YOLO_API void* yolo_open_ex2(const char* model_path, const char* backend, int th
         opt.backend = backend ? backend : "cpu";
         opt.threads = threads;
         opt.fp16 = fp16 != 0;
-        if (opt.backend == "cpu") {
+        if (quant == 0) opt.quant = QuantMode::None;
+        else if (quant == 1) opt.quant = QuantMode::W8A8;
+        else fail("unknown quantisation mode");
+        if (opt.backend == "cpu" || opt.backend == "cpu8" ||
+            opt.backend == "cpu-int8" || opt.backend == "int8") {
             opt.cpu_target = device;   // C ABI: CPU device = ISA target (-1/0/1/2)
             opt.device = -1;
         } else {
@@ -102,6 +107,10 @@ YOLO_API void* yolo_open_ex2(const char* model_path, const char* backend, int th
         delete h;
         return nullptr;
     }
+}
+
+YOLO_API void* yolo_open_ex2(const char* model_path, const char* backend, int threads, int fp16, int device) {
+    return yolo_open_ex3(model_path, backend, threads, fp16, device, 0);
 }
 
 YOLO_API void* yolo_open_ex(const char* model_path, const char* backend, int threads, int fp16, int device) {

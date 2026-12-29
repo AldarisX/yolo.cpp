@@ -139,6 +139,7 @@ python -m unittest tests.test_yolocpp -v
 
 - 只支持 detect 头，输入尺寸固定为 640x640；`.pt` 的 ZIP 条目仅支持 `STORED`。
 - x86 内置 CPU 只有 fp32（需要 SSE4.2+）；AArch64 最低要求 Cortex-A55（Armv8.2-A + FEAT_FP16），提供 fp32 与 fp16（默认 fp16 FMA 累加，可用 `YOLO_CPU_F16_ACC=0` 改用 fp32 累加，精度低于 fp32）；oneDNN/HIP/Vulkan 提供 fp16 路径。
+- INT8 为实验性功能，不建议使用。
 - Vulkan 需要 Vulkan 1.3 驱动；HIP 可用性取决于 ROCm、驱动和具体 gfx 架构。
 - RKNPU 后端仅支持 RK3566/RK3568（AXRKNPU 的 RK3588 编码器仍是占位），且始终 FP16：与 fp32 参考的最大输出差会高于 CPU fp16，检测阈值/精度按 FP16 预期；`--compare` 的 `1e-2` 严格阈值可能返回 2（输出仍会打印，不代表推理失败）。RKNPU 驱动在一次 job 超时后可能处于挂起状态，需要重启板子恢复。
 - Python 的 `classes` 过滤、`agnostic_nms=True` 和自定义 `predictor` 尚未实现。

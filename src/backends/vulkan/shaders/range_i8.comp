@@ -1,0 +1,53 @@
+// range_i8.comp - block-local min/max of an activation tensor for dynamic W8A8.
+// Every workgroup reduces a fixed 4096-element chunk and writes two floats.  A second
+// kernel (range_finalize_i8.comp) reduces those deterministic partials on the GPU.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "fp16_rne.glsl"
+#if USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define SRC float16_t
+#else
+#define SRC float
+#endif
+
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC { int v[8]; } pc;
+layout(binding = 0, std430) readonly buffer SX { SRC x[]; };
+layout(binding = 1, std430) writeonly buffer SO { float part[]; };
+
+#define P_TOTAL pc.v[0]
+#define P_OFF   pc.v[1]
+#define P_BLOCK 4096
+
+shared float smn[256];
+shared float smx[256];
+
+void main() {
+    const int gid = int(gl_WorkGroupID.x);
+    const int tid = int(gl_LocalInvocationIndex);
+    const int base = gid * P_BLOCK;
+    const int end = min(base + P_BLOCK, P_TOTAL);
+    float mn = 3.402823466e+38F;
+    float mx = -3.402823466e+38F;
+    for (int i = base + tid; i < end; i += 256) {
+        const float v = float(x[P_OFF + i]);
+        mn = min(mn, v);
+        mx = max(mx, v);
+    }
+    smn[tid] = mn;
+    smx[tid] = mx;
+    barrier();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            smn[tid] = min(smn[tid], smn[tid + s]);
+            smx[tid] = max(smx[tid], smx[tid + s]);
+        }
+        barrier();
+    }
+    if (tid == 0) {
+        part[gid * 2 + 0] = smn[0];
+        part[gid * 2 + 1] = smx[0];
+    }
+}
