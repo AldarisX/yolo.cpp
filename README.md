@@ -133,7 +133,7 @@ python -m unittest tests.test_yolocpp -v
 
 ## 调试
 
-常用设置：`YOLO_INFO=1`、`YOLO_TRACE=1`、`YOLO_CPU=neon`（x86 为 `avx512|avx2|sse4.2`）、`YOLO_CPU_F16_ACC=0`、`YOLO_VK_DEVICE=<n|name>`、`YOLO_VK_F16_ACC=0`、`YOLO_VK_WINO=auto|off|43`、`YOLO_VK_COOPMAT=1`、`YOLO_VK_SUBGROUP=0|32|64`、`YOLO_CPU_WINO=23|43`、`YOLO_HIP_CONV=im2col|hipdnn`、`YOLO_RKNPU_NODE=/dev/dri/card1`、`YOLO_RKNPU_CHUNK=<每 job 节点数>`、`YOLO_RKNPU_TRACE=1`。其他实验/诊断开关以源码中的 `getenv("YOLO_...")` 为准；其中部分会故意改变输出，仅用于计时或归因。
+常用设置：`YOLO_INFO=1`、`YOLO_TRACE=1`、`YOLO_CPU=neon`（x86 为 `avx512|avx2|sse4.2`）、`YOLO_CPU_F16_ACC=0`、`YOLO_VK_DEVICE=<n|name>`、`YOLO_VK_F16_ACC=0`、`YOLO_VK_WINO=auto|off|43`、`YOLO_VK_COOPMAT=1`、`YOLO_VK_SUBGROUP=0|32|64`、`YOLO_CPU_WINO=23|43`、`YOLO_HIP_CONV=im2col|hipdnn`、`YOLO_RKNPU_NODE=/dev/dri/card1`、`YOLO_RKNPU_CHUNK=<每 job 节点数>`、`YOLO_RKNPU_SCALED_SILU=0|1`、`YOLO_RKNPU_TRACE=1`。其他实验/诊断开关以源码中的 `getenv("YOLO_...")` 为准；其中部分会故意改变输出，仅用于计时或归因。
 
 ## 已知限制
 

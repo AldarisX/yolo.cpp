@@ -28,7 +28,9 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -61,6 +63,12 @@ struct Slot {
     float read_scale = 1.f;
 };
 
+struct ResidualFusion {
+    int add_node = -1;
+    int add_out_tid = -1;
+    int residual_tid = -1;
+};
+
 struct AttentionInfo {
     int view_node = -1;
     int split_node = -1;
@@ -74,11 +82,20 @@ struct AttentionInfo {
     int vflat_node = -1;
     int nh = 0, kd = 0, hd = 0, T = 0;
     float scale = 1.f;
+    bool q_scaled = false;  // Q channels were pre-scaled by scale/2
 };
 
 bool is_swap_last_two(const Node& nd) {
     return nd.op == Op::Transpose && nd.sizes.size() == 4 && nd.sizes[0] == 0 && nd.sizes[1] == 1 &&
            nd.sizes[2] == 3 && nd.sizes[3] == 2;
+}
+
+bool scaled_silu_requested() {
+    static const bool enabled = [] {
+        const char* v = getenv("YOLO_RKNPU_SCALED_SILU");
+        return v && *v && atoi(v) != 0;
+    }();
+    return enabled;
 }
 
 struct ProgramChunk {
@@ -101,6 +118,15 @@ public:
         slots_.assign(m.tensors.size(), Slot{});
         weight_keep_.clear();
         bias_keep_.clear();
+        conv_output_scale_.clear();
+        prebuilt_slot_.clear();
+        alias_claimed_.clear();
+        concat_buffers_.clear();
+        fused_conv_node_.clear();
+        fused_add_nodes_.clear();
+        fused_conv_out_to_add_out_.clear();
+        scaled_silu_keep_.clear();
+        conv_input_restore_.clear();
         input_host_.clear();
         input_compact_ = Buffer();
         input_is_compact_ = false;
@@ -119,6 +145,28 @@ public:
         std::vector<char> handled((size_t)nn, 0);
         std::vector<AttentionInfo> attns;
         find_attention(m, handled, attns);
+        if (getenv("YOLO_RKNPU_NODES")) {
+            for (int i = 0; i < nn; i++) {
+                const Node& nd = m.g.nodes[(size_t)i];
+                fprintf(stderr, "node %3d %-14s %-28s in:", i, op_name(nd.op), nd.name.c_str());
+                for (int t : nd.in) fprintf(stderr, " %d%s", t, t >= 0 ? m.D(t).str().c_str() : "");
+                fprintf(stderr, " out:");
+                for (int t : nd.out) fprintf(stderr, " %d%s", t, t >= 0 ? m.D(t).str().c_str() : "");
+                if (nd.op == Op::Conv)
+                    fprintf(stderr, " act=%d k=%d s=%d g=%d", nd.conv.act, nd.conv.kh, nd.conv.sh, nd.conv.groups);
+                fprintf(stderr, "\n");
+            }
+        }
+        plan_concat_aliasing(m, handled);
+        plan_residual_fusion(m, handled);
+        plan_silu_scale_propagation(m, handled);
+        if (getenv("YOLO_RKNPU_NODES")) {
+            for (const auto& kv : fused_conv_node_)
+                fprintf(stderr, "fused add: conv %d -> add %d (residual %d)\n",
+                        kv.first, kv.second.add_node, kv.second.residual_tid);
+            fprintf(stderr, "scaled silu keep: %zu producers, %zu restored consumers\n",
+                    scaled_silu_keep_.size(), conv_input_restore_.size());
+        }
 
         // Graph input. The compact C=3 layout is used by the first conv; any other input
         // needs an ordinary Feature (C must be a multiple of the RK356x channel atom).
@@ -140,15 +188,28 @@ public:
 
         programs_.clear();
         program_ = nullptr;
-        // Keep each submitted job well below the driver's 6 s timeout. Attention heads are
-        // split separately in lower_attention(); ordinary nodes are grouped in small chunks
-        // so a single submit never accumulates a huge PC chain. YOLO_RKNPU_CHUNK overrides
-        // the node count per chunk (1 = one submit per node, for debugging).
+        // Keep each submitted job below the driver's 6 s timeout while avoiding
+        // unnecessary command-buffer allocations and cache-sync calls. 256 nodes
+        // puts current YOLO8/11/26 graphs in a single submit (still far below
+        // the timeout); larger graphs are split. YOLO_RKNPU_CHUNK overrides the
+        // node count per chunk (1 = one submit per node, for debugging).
         const char* chunk_env = getenv("YOLO_RKNPU_CHUNK");
-        const int chunk_nodes = (chunk_env && *chunk_env) ? std::max(1, atoi(chunk_env)) : 16;
+        const int chunk_nodes = (chunk_env && *chunk_env) ? std::max(1, atoi(chunk_env)) : 256;
         const int chunk_size = std::max(1, std::min(nn, chunk_nodes));
+        // Do not let a chunk end on a MaxPool (PPU) node: a job whose final
+        // task is the RK3566 PPU needs a driver reset after submit, which
+        // costs about 100 ms. Extend the chunk past consecutive MaxPool nodes
+        // at the boundary instead.
+        std::vector<char> is_chunk_start((size_t)nn, 0);
+        is_chunk_start[0] = 1;
+        for (int e = chunk_size; e < nn; ) {
+            while (e < nn && m.g.nodes[(size_t)e - 1].op == Op::MaxPool) ++e;
+            if (e >= nn) break;
+            is_chunk_start[(size_t)e] = 1;
+            e += chunk_size;
+        }
         for (int i = 0; i < nn; i++) {
-            if (i % chunk_size == 0)
+            if (is_chunk_start[(size_t)i])
                 start_program(strfmt("%d:%s", i, m.g.nodes[(size_t)i].name.c_str()));
             if (handled[(size_t)i]) {
                 for (const AttentionInfo& a : attns) {
@@ -163,6 +224,7 @@ public:
                 }
                 continue;
             }
+            if (fused_add_nodes_.count(i)) continue;
             const Node& nd = m.g.nodes[(size_t)i];
             try {
                 lower_node(m, i);
@@ -275,6 +337,35 @@ private:
     }
 
     Tensor alloc_feature_slot(int tid) {
+        const auto pre = prebuilt_slot_.find(tid);
+        if (pre != prebuilt_slot_.end()) {
+            Slot& s = slots_[(size_t)tid];
+            s.kind = Slot::Kind::Feature;
+            s.feature = pre->second;
+            s.pieces.clear();
+            s.read_scale = 1.f;
+            return pre->second;
+        }
+        const auto fused = fused_conv_out_to_add_out_.find(tid);
+        if (fused != fused_conv_out_to_add_out_.end()) {
+            const int add_tid = fused->second;
+            Tensor target;
+            const auto pre_add = prebuilt_slot_.find(add_tid);
+            if (pre_add != prebuilt_slot_.end()) {
+                target = pre_add->second;
+            } else {
+                const TensorDesc& ad = model_->D(add_tid);
+                if (ad.n != 1)
+                    fail("rknpu: batch size other than 1 is not supported");
+                target = make_feature(ad.c, ad.h, ad.w, "activation");
+            }
+            Slot& as = slots_[(size_t)add_tid];
+            as.kind = Slot::Kind::Feature;
+            as.feature = target;
+            as.pieces.clear();
+            as.read_scale = 1.f;
+            return target;
+        }
         const TensorDesc& d = model_->D(tid);
         if (d.n != 1) fail("rknpu: batch size other than 1 is not supported");
         Tensor t = make_feature(d.c, d.h, d.w, "activation");
@@ -316,7 +407,7 @@ private:
         return a.n == b.n && a.c == b.c && a.h == b.h && a.w == b.w;
     }
 
-    void find_attention(Model& m, std::vector<char>& handled, std::vector<AttentionInfo>& attns) const {
+    void find_attention(Model& m, std::vector<char>& handled, std::vector<AttentionInfo>& attns) {
         const int nn = (int)m.g.nodes.size();
         for (int si = 0; si < nn; si++) {
             const Node& sp = m.g.nodes[(size_t)si];
@@ -440,6 +531,36 @@ private:
             if (!same_desc(flat_desc, m.D(m.g.nodes[(size_t)a.vflat_node].out[0])))
                 fail(tag + ": rknpu flat and vflat shapes differ");
 
+            // Fold the softmax score scale into the qkv convolution's Q output
+            // channels (scale/2, compensated by softmax(scale=2)). This removes
+            // one full-tensor multiply per attention head. It is only valid
+            // when the qkv convolution is a dense 1x1 with no activation and
+            // does not take the CNA channel-tiling path; otherwise fall back
+            // to scaling inside softmax.
+            const int qkv_idx = producer_[(size_t)view.in[0]];
+            if (qkv_idx >= 0) {
+                const Node& qc = m.g.nodes[(size_t)qkv_idx];
+                if (qc.op == Op::Conv) {
+                    const TensorDesc qin = m.D(qc.in[0]);
+                    const TensorDesc qout = m.D(qc.out[0]);
+                    const int D = 2 * a.kd + a.hd;
+                    const bool tiled = qin.c >= 32 && qin.c % 16 == 0 &&
+                                       (int64_t)qin.w * ((qin.c / 16) - 1) > 2047;
+                    const bool compact = qin.c == 3 && qc.in[0] == m.input_tid;
+                    if (qc.conv.act == 0 && qc.conv.groups == 1 && qc.conv.kh == 1 &&
+                        qc.conv.kw == 1 && qout.c == a.nh * D && !tiled && !compact &&
+                        conv_output_scale_.find(qkv_idx) == conv_output_scale_.end()) {
+                        std::vector<float> sc((size_t)qout.c, 1.f);
+                        const float factor = a.scale * 0.5f;
+                        for (int h = 0; h < a.nh; h++)
+                            for (int i = 0; i < a.kd; i++)
+                                sc[(size_t)(h * D + i)] = factor;
+                        conv_output_scale_[qkv_idx] = std::move(sc);
+                        a.q_scaled = true;
+                    }
+                }
+            }
+
             const int ids[] = {a.view_node, a.split_node, a.qT_node, a.qk_node, a.scale_node,
                                a.softmax_node, a.attnT_node, a.vattn_node, a.flat_node, a.vflat_node};
             for (int idx : ids) {
@@ -461,6 +582,291 @@ private:
         program_ = programs_.back().program.get();
     }
 
+    // Re-point a concat output's storage so that each aliasable producer writes
+    // directly into its final channel slice. This removes the concat copy and,
+    // for C2f/C3k2, the preceding Split copy: the conv that fed the Split writes
+    // the first channels and all split pieces are aliased views of that region.
+    static bool concat_alias_producer(Op op) {
+        switch (op) {
+            case Op::Conv:
+            case Op::Silu:
+            case Op::Sigmoid:
+            case Op::Add:
+            case Op::Sub:
+            case Op::Mul:
+            case Op::Div:
+            case Op::MaxPool:
+            case Op::Upsample:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    void plan_concat_aliasing(Model& m, const std::vector<char>& handled) {
+        const char* env = getenv("YOLO_RKNPU_CONCAT_ALIAS");
+        if (env && *env && atoi(env) == 0) return;
+        const int nn = (int)m.g.nodes.size();
+        struct Entry {
+            int tid;
+            int channel;
+        };
+        for (int ci = 0; ci < nn; ci++) {
+            const Node& nd = m.g.nodes[(size_t)ci];
+            if (nd.op != Op::Concat || handled[(size_t)ci] || nd.axis != 1) continue;
+            if (nd.out.size() != 1 || nd.in.size() < 2) continue;
+            const TensorDesc od = m.D(nd.out[0]);
+            if (od.n != 1 || od.c <= 0 || od.c % 16 != 0) continue;
+            bool eligible = true;
+            for (int tid : nd.in) {
+                if (tid < 0 || (size_t)tid >= m.g.descs.size()) {
+                    eligible = false;
+                    break;
+                }
+                const TensorDesc d = m.D(tid);
+                if (d.n != 1 || d.h != od.h || d.w != od.w || d.c <= 0 || d.c % 16 != 0) {
+                    eligible = false;
+                    break;
+                }
+            }
+            if (!eligible) continue;
+
+            std::vector<char> consumed(nd.in.size(), 0);
+            std::vector<Entry> entries;
+            std::set<int> claimed;
+            int channels = 0;
+            bool ok = true;
+            auto claim = [&](int tid, int offset) -> bool {
+                if (tid < 0 || (size_t)tid >= m.g.descs.size()) return false;
+                const TensorDesc d = m.D(tid);
+                if (d.n != 1 || d.h != od.h || d.w != od.w || d.c <= 0 ||
+                    d.c % 4 != 0 || offset < 0 || offset % 4 != 0)
+                    return false;
+                if (claimed.count(tid) || alias_claimed_.count(tid) ||
+                    prebuilt_slot_.count(tid))
+                    return false;
+                claimed.insert(tid);
+                entries.push_back({tid, offset});
+                return true;
+            };
+
+            for (size_t i = 0; i < nd.in.size() && ok; i++) {
+                if (consumed[i]) continue;
+                const int tid = nd.in[i];
+                const int p = producer_[(size_t)tid];
+                if (p >= 0 && m.g.nodes[(size_t)p].op == Op::Split) {
+                    const Node& sp = m.g.nodes[(size_t)p];
+                    if (handled[(size_t)p] || sp.axis != 1 || sp.in.size() != 1 ||
+                        sp.out.empty() || sp.out[0] != tid) {
+                        ok = false;
+                        break;
+                    }
+                    const size_t nouts = sp.out.size();
+                    if (i + nouts > nd.in.size()) {
+                        ok = false;
+                        break;
+                    }
+                    for (size_t j = 0; j < nouts; j++) {
+                        if (nd.in[i + j] != sp.out[j] || consumed[i + j]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) break;
+                    const int base_tid = sp.in[0];
+                    const int pb = base_tid >= 0 ? producer_[(size_t)base_tid] : -1;
+                    if (pb < 0 || handled[(size_t)pb] ||
+                        !concat_alias_producer(m.g.nodes[(size_t)pb].op)) {
+                        ok = false;
+                        break;
+                    }
+                    const TensorDesc bd = m.D(base_tid);
+                    if (bd.n != 1 || bd.h != od.h || bd.w != od.w || bd.c <= 0 ||
+                        bd.c % 4 != 0) {
+                        ok = false;
+                        break;
+                    }
+                    int sum = 0;
+                    for (int out_tid : sp.out) {
+                        const TensorDesc d = m.D(out_tid);
+                        if (d.n != 1 || d.h != od.h || d.w != od.w || d.c <= 0 ||
+                            d.c % 4 != 0) {
+                            ok = false;
+                            break;
+                        }
+                        sum += d.c;
+                    }
+                    if (!ok || sum != bd.c) {
+                        ok = false;
+                        break;
+                    }
+                    if (!claim(base_tid, channels)) {
+                        ok = false;
+                        break;
+                    }
+                    int off = channels;
+                    for (int out_tid : sp.out) {
+                        if (!claim(out_tid, off)) {
+                            ok = false;
+                            break;
+                        }
+                        off += m.D(out_tid).c;
+                    }
+                    if (!ok) break;
+                    for (size_t j = 0; j < nouts; j++) consumed[i + j] = 1;
+                    channels = off;
+                } else {
+                    if (p < 0 || handled[(size_t)p] ||
+                        !concat_alias_producer(m.g.nodes[(size_t)p].op) ||
+                        !claim(tid, channels)) {
+                        ok = false;
+                        break;
+                    }
+                    channels += m.D(tid).c;
+                }
+            }
+            if (!ok || channels != od.c) continue;
+
+            Tensor cat = make_feature(od.c, od.h, od.w, "concat alias");
+            const std::uint64_t plane_bytes =
+                ((static_cast<std::uint64_t>(od.h) * od.w + 3u) & ~3u) * 8u;
+            for (const Entry& e : entries) {
+                const TensorDesc d = m.D(e.tid);
+                const std::size_t offset = static_cast<std::size_t>(
+                    (static_cast<std::uint64_t>(e.channel) / 4u) * plane_bytes);
+                prebuilt_slot_.emplace(
+                    e.tid, device_->create_feature_view(cat.buffer(), Shape({d.c, d.h, d.w}),
+                                                         offset));
+                alias_claimed_.insert(e.tid);
+            }
+            prebuilt_slot_.emplace(nd.out[0], cat);
+            alias_claimed_.insert(nd.out[0]);
+            concat_buffers_.push_back(cat);
+        }
+    }
+
+    // Fuse a residual Add into the converter of its SiLU Conv producer when
+    // the Add is the conv output's only consumer and the residual is already
+    // available at the conv's position. The converter writes the Add output
+    // directly (and can write a concat alias view). YOLO_RKNPU_FUSE_ADD=0
+    // disables this for A/B.
+    void plan_residual_fusion(Model& m, const std::vector<char>& handled) {
+        const char* env = getenv("YOLO_RKNPU_FUSE_ADD");
+        if (env && *env && atoi(env) == 0) return;
+        const int nn = (int)m.g.nodes.size();
+        std::vector<char> observable(m.g.descs.size(), 0);
+        for (int tid : m.g.outputs)
+            if (tid >= 0 && (size_t)tid < observable.size()) observable[(size_t)tid] = 1;
+        for (int tid : m.layer_out)
+            if (tid >= 0 && (size_t)tid < observable.size()) observable[(size_t)tid] = 1;
+        for (int ai = 0; ai < nn; ai++) {
+            const Node& nd = m.g.nodes[(size_t)ai];
+            if (nd.op != Op::Add || handled[(size_t)ai] || nd.in.size() != 2 ||
+                nd.out.size() != 1)
+                continue;
+            int chosen_conv = -1;
+            int chosen_residual = -1;
+            for (int side = 0; side < 2; side++) {
+                const int conv_tid = nd.in[(size_t)side];
+                const int res_tid = nd.in[(size_t)(1 - side)];
+                if (conv_tid < 0 || res_tid < 0) continue;
+                const int ci = producer_[(size_t)conv_tid];
+                if (ci < 0 || handled[(size_t)ci]) continue;
+                const Node& cn = m.g.nodes[(size_t)ci];
+                if (cn.op != Op::Conv || cn.out.size() != 1 ||
+                    cn.out[0] != conv_tid)
+                    continue;
+                if (observable[(size_t)conv_tid]) continue;
+                if (consumers_[(size_t)conv_tid].size() != 1 ||
+                    consumers_[(size_t)conv_tid][0] != ai)
+                    continue;
+                if (cn.conv.groups != 1) continue;
+                const TensorDesc cin = m.D(cn.in[0]);
+                const TensorDesc cout = m.D(conv_tid);
+                // Keep the compact C=3, low-channel (C=8/N=4 wrappers) and CNA
+                // channel-tiling paths out of the fusion; their final output is
+                // not a single conv/converter task.
+                if (cin.c == 3 && cn.in[0] == m.input_tid) continue;
+                if ((cin.c != 8 && cin.c % 16 != 0) || cout.c % 8 != 0)
+                    continue;
+                if (cin.c >= 32 &&
+                    (int64_t)cin.w * ((cin.c / 16) - 1) > 2047)
+                    continue;
+                // The SiLU converter fusion shares the RDMA surface notch
+                // between the FP32 intermediate and FP16 residual; that only
+                // matches when the output plane has no alignment padding.
+                if (cn.conv.act == 1 &&
+                    ((int64_t)cout.h * cout.w) % 4 != 0)
+                    continue;
+                const int rp = producer_[(size_t)res_tid];
+                if (rp >= ci) continue;
+                if (rp >= 0 && handled[(size_t)rp] &&
+                    m.g.nodes[(size_t)rp].op != Op::Reshape)
+                    continue;
+                chosen_conv = ci;
+                chosen_residual = res_tid;
+                break;
+            }
+            if (chosen_conv < 0) continue;
+            ResidualFusion f;
+            f.add_node = ai;
+            f.add_out_tid = nd.out[0];
+            f.residual_tid = chosen_residual;
+            fused_conv_node_[chosen_conv] = f;
+            fused_add_nodes_.insert(ai);
+            fused_conv_out_to_add_out_[m.g.nodes[(size_t)chosen_conv].out[0]] =
+                nd.out[0];
+        }
+    }
+
+    // A scaled SiLU convolution normally writes its scaled FP16 intermediate
+    // and appends a broadcast Mul to restore normal scale. When that output
+    // feeds exactly one ordinary convolution, the restore factor can instead
+    // be folded into the consumer's input weights. This removes the Mul and
+    // one FP16 rounding step. Only direct Conv->Conv pairs are propagated;
+    // concat/split/residual consumers keep the restore Mul.
+    void plan_silu_scale_propagation(Model& m, const std::vector<char>& handled) {
+        if (!scaled_silu_requested()) return;
+        std::vector<char> observable(m.g.descs.size(), 0);
+        for (int tid : m.g.outputs)
+            if (tid >= 0 && (size_t)tid < observable.size()) observable[(size_t)tid] = 1;
+        for (int tid : m.layer_out)
+            if (tid >= 0 && (size_t)tid < observable.size()) observable[(size_t)tid] = 1;
+        auto is_channel_tiled = [&](const Node& nd) {
+            const TensorDesc in = m.D(nd.in[0]);
+            if (in.c == 3 && nd.in[0] == m.input_tid) return false;
+            const bool depthwise =
+                nd.conv.groups == in.c && nd.conv.groups == m.D(nd.out[0]).c;
+            if (depthwise) return false;
+            return in.c >= 32 && in.c % 16 == 0 && in.w > 0 &&
+                   (int64_t)in.w * ((in.c / 16) - 1) > 2047;
+        };
+        const int nn = (int)m.g.nodes.size();
+        for (int i = 0; i < nn; i++) {
+            if (handled[(size_t)i]) continue;
+            const Node& nd = m.g.nodes[(size_t)i];
+            if (nd.op != Op::Conv || nd.conv.act != 1) continue;
+            if (fused_conv_node_.count(i) || nd.out.empty()) continue;
+            if (is_channel_tiled(nd)) continue;
+            const int tid = nd.out[0];
+            const TensorDesc out = m.D(tid);
+            if (out.n != 1 || out.c % 16 != 0 || out.c > 8192 ||
+                out.h > 8192 || out.w > 8192)
+                continue;
+            if (observable[(size_t)tid]) continue;
+            if (consumers_[(size_t)tid].size() != 1) continue;
+            const int ci = consumers_[(size_t)tid][0];
+            if (ci < 0 || handled[(size_t)ci]) continue;
+            const Node& cn = m.g.nodes[(size_t)ci];
+            if (cn.op != Op::Conv || cn.in.empty() || cn.out.empty() ||
+                cn.in[0] != tid)
+                continue;
+            if (is_channel_tiled(cn)) continue;
+            scaled_silu_keep_.insert(i);
+            conv_input_restore_.insert(ci);
+        }
+    }
+
     void lower_attention(Model& m, const AttentionInfo& a) {
         const Node& view = m.g.nodes[(size_t)a.view_node];
         const Node& split = m.g.nodes[(size_t)a.split_node];
@@ -470,25 +876,26 @@ private:
         const int nh = a.nh, kd = a.kd, hd = a.hd;
 
         const Tensor& qkv = feature_of(view.in[0]);
+        const std::uint64_t qkv_plane_bytes =
+            ((static_cast<std::uint64_t>(H) * W + 3u) & ~3u) * 8u;
 
-        // Split the head-major qkv channels into per-head [q(kd), k(kd), v(hd)] Features.
+        // Per-head q/k/v views into the head-major qkv Feature. The channel
+        // offsets are multiples of 4, so no Split copy is needed.
         std::vector<Tensor> qh, kh, vh;
         qh.reserve((size_t)nh);
         kh.reserve((size_t)nh);
         vh.reserve((size_t)nh);
         for (int h = 0; h < nh; h++) {
-            qh.push_back(make_feature(kd, H, W, "attention q"));
-            kh.push_back(make_feature(kd, H, W, "attention k"));
-            vh.push_back(make_feature(hd, H, W, "attention v"));
+            const std::uint64_t q_ch = static_cast<std::uint64_t>(h) * (2 * kd + hd);
+            const std::uint64_t k_ch = q_ch + kd;
+            const std::uint64_t v_ch = q_ch + 2 * kd;
+            qh.push_back(device_->create_feature_view(
+                qkv.buffer(), Shape({kd, H, W}), (q_ch / 4u) * qkv_plane_bytes));
+            kh.push_back(device_->create_feature_view(
+                qkv.buffer(), Shape({kd, H, W}), (k_ch / 4u) * qkv_plane_bytes));
+            vh.push_back(device_->create_feature_view(
+                qkv.buffer(), Shape({hd, H, W}), (v_ch / 4u) * qkv_plane_bytes));
         }
-        std::vector<const Tensor*> split_outs;
-        split_outs.reserve((size_t)nh * 3);
-        for (int h = 0; h < nh; h++) {
-            split_outs.push_back(&qh[(size_t)h]);
-            split_outs.push_back(&kh[(size_t)h]);
-            split_outs.push_back(&vh[(size_t)h]);
-        }
-        program_->split(qkv, split_outs);
 
         // The qkv Reshape is just a view of the conv output.
         {
@@ -521,15 +928,28 @@ private:
         }
 
         std::vector<FeaturePiece> qT_pieces, qk_pieces, probs_pieces, attnT_pieces, vattn_pieces;
-        std::vector<Tensor> out_heads;
-        out_heads.reserve((size_t)nh);
+        // The final flat output is allocated up front; each head's PV result
+        // writes directly into its channel slice, removing the final Concat.
+        Tensor flat = make_feature(out_desc.c, out_desc.h, out_desc.w, "attention flat");
+        // 1x1 convolutions can compute the two attention matmuls directly: the
+        // MatMul B weight layout for K x N is identical to the 1x1 conv weight
+        // layout [N/8][C/16][1][8][16]. The conv path uses the CNA banding and
+        // weight streaming and is considerably faster than the small MatMul
+        // tasks for these [T, kd] x [kd, T] shapes. Set to 0 to compare.
+        static const bool attn_conv = [] {
+            const char* v = getenv("YOLO_RKNPU_ATTN_CONV");
+            return !(v && *v && atoi(v) == 0);
+        }();
+        Conv2dAttrs mm_conv;
+        mm_conv.kernel = 1;
+        mm_conv.stride = 1;
 
-        // Each head is its own job: its layout transforms emit thousands of tiny DPU tasks,
-        // and several heads in one submit exceed the driver's 6 s job timeout on RK3566
-        // (4-head attention blocks do, 2-head ones barely fit). Per-head programs keep every
-        // submit well under that limit and let a timed-out head fail in isolation.
+        // All heads and the final concat stay in the current program chunk.
+        // A head used to be split into its own job because the old layout
+        // transforms emitted thousands of tiny tasks; the current transforms
+        // are an order of magnitude smaller, so one submit per attention block
+        // avoids several fixed submit costs.
         for (int h = 0; h < nh; h++) {
-            start_program(strfmt("%s.head%d", view.name.c_str(), h));
             const Tensor q_resh = device_->reshape_feature(qh[(size_t)h], Shape({kd, T, 1}));
             const Tensor k_resh = device_->reshape_feature(kh[(size_t)h], Shape({kd, T, 1}));
             const Tensor v_resh = device_->reshape_feature(vh[(size_t)h], Shape({hd, T, 1}));
@@ -540,13 +960,21 @@ private:
             Buffer qB = device_->allocate((size_t)T * kd * 2);
             program_->pack_matmul_b_transposed(qT, qB);
 
-            Tensor scores = make_feature(T, T, 1, "attention scores");
-            program_->matmul_native_a(k_resh, qB, scores);
-            // Fold the attention score scale into the softmax Exp pre-scale:
-            // softmax(scores * scale) without a full-tensor scale pass. The
-            // qk node stays unscaled; the scale node is read back scaled.
+            Tensor scores;
+            if (attn_conv) {
+                Tensor scores_grid = make_feature(T, H, W, "attention scores");
+                program_->conv2d(kh[(size_t)h], qB, scores_grid, mm_conv);
+                scores = device_->reshape_feature(scores_grid, Shape({T, T, 1}));
+            } else {
+                scores = make_feature(T, T, 1, "attention scores");
+                program_->matmul_native_a(k_resh, qB, scores);
+            }
+            // The attention score scale is folded into softmax's Exp
+            // pre-scale. When the qkv conv's Q channels were pre-scaled by
+            // scale/2, softmax(scale=2) is equivalent and the library skips
+            // the full-tensor multiply.
             Tensor probs = make_feature(T, T, 1, "attention probs");
-            program_->softmax(scores, probs, a.scale);
+            program_->softmax(scores, probs, a.q_scaled ? 2.0f : a.scale);
             Tensor probs_t = make_feature(T, T, 1, "attention probs transpose");
             program_->transpose_feature(probs, probs_t);
 
@@ -557,39 +985,36 @@ private:
             Buffer vB = device_->allocate((size_t)T * hd * 2);
             program_->pack_matmul_b_transposed(v_norm, vB);
 
-            Tensor out = make_feature(hd, T, 1, "attention output");
-            program_->matmul_native_a(probs_t, vB, out);
+            const Tensor out_grid = device_->create_feature_view(
+                flat.buffer(), Shape({hd, H, W}),
+                (static_cast<std::uint64_t>(h) * hd / 4u) * qkv_plane_bytes);
+            Tensor out;
+            if (attn_conv) {
+                Tensor probs_t_grid = device_->reshape_feature(probs_t, Shape({T, H, W}));
+                program_->conv2d(probs_t_grid, vB, out_grid, mm_conv);
+                out = device_->reshape_feature(out_grid, Shape({hd, T, 1}));
+            } else {
+                out = device_->reshape_feature(out_grid, Shape({hd, T, 1}));
+                program_->matmul_native_a(probs_t, vB, out);
+            }
 
             qT_pieces.push_back({qT, true});
             qk_pieces.push_back({scores, false});
             probs_pieces.push_back({probs, false});
             attnT_pieces.push_back({probs_t, false});
             vattn_pieces.push_back({out, false});
-            out_heads.push_back(out);
         }
 
         set_pieces(m.g.nodes[(size_t)a.qT_node].out[0], std::move(qT_pieces));
         const int qk_out = m.g.nodes[(size_t)a.qk_node].out[0];
         set_pieces(qk_out, std::move(qk_pieces));
         slots_[(size_t)m.g.nodes[(size_t)a.scale_node].out[0]] = slots_[(size_t)qk_out];
-        slots_[(size_t)m.g.nodes[(size_t)a.scale_node].out[0]].read_scale = a.scale;
+        slots_[(size_t)m.g.nodes[(size_t)a.scale_node].out[0]].read_scale =
+            a.q_scaled ? 2.0f : a.scale;
         set_pieces(m.g.nodes[(size_t)a.softmax_node].out[0], std::move(probs_pieces));
         set_pieces(m.g.nodes[(size_t)a.attnT_node].out[0], std::move(attnT_pieces));
         set_pieces(m.g.nodes[(size_t)a.vattn_node].out[0], std::move(vattn_pieces));
 
-        // Collapse per-head [hd,T,1] results into the [C,H,W] flat tensor.
-        start_program(strfmt("%s.flat", view.name.c_str()));
-        Tensor flat = make_feature(out_desc.c, out_desc.h, out_desc.w, "attention flat");
-        std::vector<Tensor> out_views;
-        std::vector<const Tensor*> out_ptrs;
-        out_views.reserve((size_t)nh);
-        out_ptrs.reserve((size_t)nh);
-        for (int h = 0; h < nh; h++) {
-            out_views.push_back(
-                device_->reshape_feature(out_heads[(size_t)h], Shape({hd, out_desc.h, out_desc.w})));
-            out_ptrs.push_back(&out_views.back());
-        }
-        program_->concat(out_ptrs, flat);
         {
             Slot& s = slots_[(size_t)m.g.nodes[(size_t)a.flat_node].out[0]];
             s.kind = Slot::Kind::Feature;
@@ -625,8 +1050,41 @@ private:
                     lower_binary(m, nd, BinaryOp::Mul);
                 }
                 break;
-            case Op::Concat: lower_concat(m, nd); break;
-            case Op::Split: lower_split(m, nd); break;
+            case Op::Concat: {
+                const auto pre = prebuilt_slot_.find(nd.out[0]);
+                if (pre != prebuilt_slot_.end()) {
+                    Slot& s = slots_[(size_t)nd.out[0]];
+                    s.kind = Slot::Kind::Feature;
+                    s.feature = pre->second;
+                    s.pieces.clear();
+                    s.read_scale = 1.f;
+                } else {
+                    lower_concat(m, nd);
+                }
+                break;
+            }
+            case Op::Split: {
+                bool any = false;
+                bool all = true;
+                for (int tid : nd.out) {
+                    const bool pre = prebuilt_slot_.find(tid) != prebuilt_slot_.end();
+                    any = any || pre;
+                    all = all && pre;
+                }
+                if (any) {
+                    if (!all) fail("rknpu: Split is only partially prebuilt");
+                    for (int tid : nd.out) {
+                        Slot& s = slots_[(size_t)tid];
+                        s.kind = Slot::Kind::Feature;
+                        s.feature = prebuilt_slot_.at(tid);
+                        s.pieces.clear();
+                        s.read_scale = 1.f;
+                    }
+                } else {
+                    lower_split(m, nd);
+                }
+                break;
+            }
             case Op::MaxPool: lower_maxpool(m, nd); break;
             case Op::Upsample: lower_upsample(m, nd); break;
             case Op::Reshape: {
@@ -676,23 +1134,71 @@ private:
         attrs.silu = a.act == 1;
         attrs.depthwise = (a.groups == in.c && a.groups == oc);
 
-        Buffer bias = device_->allocate((size_t)oc * sizeof(float));
-        bias.write(bt.host.data(), (size_t)oc * sizeof(float));
-        bias_keep_.push_back(bias);
-
         const bool compact_c3 = in.c == 3 && nd.in[0] == m.input_tid;
         // RK3566 CNA accepts a dense convolution only while W*(C/16-1) <= 2047; above
         // that its internal data-entry counter overflows and the result is silently
         // wrong. The vendor path splits input channels (ChannelTile); do the same here
         // with a device split, per-chunk convolutions and a final partial-sum add.
-        if (!compact_c3 && !attrs.depthwise && in.c >= 32 && in.c % 16 == 0 &&
-            (int64_t)in.w * ((in.c / 16) - 1) > 2047) {
+        const bool channel_tiled =
+            !compact_c3 && !attrs.depthwise && in.c >= 32 && in.c % 16 == 0 &&
+            (int64_t)in.w * ((in.c / 16) - 1) > 2047;
+        const auto fused = fused_conv_node_.find(node_idx);
+        // Only the Conv->Conv keep-scaled pairs use the custom LUT: their output
+        // scale is folded into the consumer's weights and does not add an extra
+        // FP16 rounding. Other SiLU convs stay on the original FP32 intermediate
+        // path to keep accuracy close to the reference.
+        const bool use_scaled_silu =
+            scaled_silu_requested() && attrs.silu && !channel_tiled &&
+            fused == fused_conv_node_.end() && od.c % 16 == 0 && od.c <= 8192 &&
+            od.h <= 8192 && od.w <= 8192 &&
+            scaled_silu_keep_.count(node_idx) != 0;
+        attrs.silu_scaled = use_scaled_silu;
+        attrs.silu_scaled_keep = use_scaled_silu;
+        const bool input_restore = conv_input_restore_.count(node_idx) != 0;
+
+        // Optional per-output-channel pre-scale (used to fold the attention
+        // score scale into the qkv convolution's Q channels), plus the scaled
+        // SiLU LUT input scale and any folded restore factor from a producer.
+        std::vector<float> scaled_w, scaled_b;
+        const std::vector<float>* w_host = &wt.host;
+        const std::vector<float>* b_host = &bt.host;
+        const auto sit = conv_output_scale_.find(node_idx);
+        if (sit != conv_output_scale_.end() || use_scaled_silu || input_restore) {
+            const std::vector<float>* sc =
+                sit != conv_output_scale_.end() ? &sit->second : nullptr;
+            if (sc != nullptr && (int)sc->size() != oc)
+                fail("rknpu: convolution scale vector does not match output channels");
+            const float silu_factor =
+                use_scaled_silu ? rknpu::kSiluScaledWeightScale : 1.0f;
+            const float input_factor =
+                input_restore ? rknpu::kSiluScaledRestore : 1.0f;
+            const size_t per = wt.desc.h * (size_t)wt.desc.w;
+            scaled_w.resize(wt.host.size());
+            scaled_b.resize((size_t)oc);
+            for (int o = 0; o < oc; o++) {
+                const float bias_factor =
+                    (sc ? (*sc)[(size_t)o] : 1.0f) * silu_factor;
+                const float weight_factor = bias_factor * input_factor;
+                const size_t base = (size_t)o * per;
+                for (size_t z = 0; z < per; z++)
+                    scaled_w[base + z] = wt.host[base + z] * weight_factor;
+                scaled_b[(size_t)o] = bt.host[(size_t)o] * bias_factor;
+            }
+            w_host = &scaled_w;
+            b_host = &scaled_b;
+        }
+
+        Buffer bias = device_->allocate((size_t)oc * sizeof(float));
+        bias.write(b_host->data(), (size_t)oc * sizeof(float));
+        bias_keep_.push_back(bias);
+
+        if (channel_tiled) {
             lower_conv_channel_tiled(m, nd, in, od, wt, bt, bias, attrs);
             return;
         }
         if (compact_c3) {
             if (!input_is_compact_) fail("compact C=3 input was not allocated");
-            const std::vector<uint16_t> packed = device_->pack_conv_weight_c3_fp16(wt.host, (uint32_t)wt.desc.c, attrs.kernel);
+            const std::vector<uint16_t> packed = device_->pack_conv_weight_c3_fp16(*w_host, (uint32_t)wt.desc.c, attrs.kernel);
             Buffer wb = device_->allocate(packed.size() * sizeof(uint16_t));
             wb.write(packed.data(), packed.size() * sizeof(uint16_t));
             weight_keep_.push_back(wb);
@@ -701,21 +1207,27 @@ private:
             return;
         }
         const Tensor in_feat = feature_of(nd.in[0]);
+        const Tensor residual = fused != fused_conv_node_.end()
+            ? feature_of(fused->second.residual_tid)
+            : Tensor();
         const Tensor out = alloc_feature_slot(nd.out[0]);
         if (attrs.depthwise) {
             const std::vector<uint16_t> packed =
-                device_->pack_depthwise_weight_fp16(wt.host, (uint32_t)wt.desc.c, attrs.kernel);
+                device_->pack_depthwise_weight_fp16(*w_host, (uint32_t)wt.desc.c, attrs.kernel);
             Buffer wb = device_->allocate(packed.size() * sizeof(uint16_t));
             wb.write(packed.data(), packed.size() * sizeof(uint16_t));
             weight_keep_.push_back(wb);
             program_->conv2d(in_feat, wb, bias, out, attrs);
         } else {
             const std::vector<uint16_t> packed =
-                device_->pack_conv_weight_fp16(wt.host, (uint32_t)wt.desc.c, (uint32_t)wt.desc.h, attrs.kernel);
+                device_->pack_conv_weight_fp16(*w_host, (uint32_t)wt.desc.c, (uint32_t)wt.desc.h, attrs.kernel);
             Buffer wb = device_->allocate(packed.size() * sizeof(uint16_t));
             wb.write(packed.data(), packed.size() * sizeof(uint16_t));
             weight_keep_.push_back(wb);
-            program_->conv2d(in_feat, wb, bias, out, attrs);
+            if (fused != fused_conv_node_.end())
+                program_->conv2d_add(in_feat, wb, bias, residual, out, attrs);
+            else
+                program_->conv2d(in_feat, wb, bias, out, attrs);
         }
     }
 
@@ -899,6 +1411,15 @@ private:
     std::vector<std::vector<int>> consumers_;
     std::vector<Buffer> weight_keep_;
     std::vector<Buffer> bias_keep_;
+    std::map<int, std::vector<float>> conv_output_scale_;
+    std::map<int, Tensor> prebuilt_slot_;
+    std::set<int> alias_claimed_;
+    std::vector<Tensor> concat_buffers_;
+    std::map<int, ResidualFusion> fused_conv_node_;
+    std::set<int> fused_add_nodes_;
+    std::map<int, int> fused_conv_out_to_add_out_;
+    std::set<int> scaled_silu_keep_;
+    std::set<int> conv_input_restore_;
     Buffer input_compact_;
     bool input_is_compact_ = false;
     std::vector<float> input_host_;
