@@ -102,7 +102,20 @@ for r in results:
     print(r.boxes.xyxy, r.boxes.conf, r.boxes.cls)
 ```
 
-设备选择、predict 参数和 C ABI 见 [python/README.md](python/README.md)。
+设备选择用 `list_devices()`：默认枚举 Vulkan 设备，`include_cpu=True` 追加编译进库的 CPU 目标；返回的 `DeviceInfo` 可直接传给 `YOLO(..., device=target)`：
+
+```python
+import yolocpp
+
+targets = yolocpp.list_devices(include_cpu=True)
+gpu = next((d for d in targets if d.backend == "vulkan"), None)
+target = gpu or next((d for d in targets if d.backend == "cpu"), None)
+if target is None:
+    raise RuntimeError("没有可用推理设备")
+model = yolocpp.YOLO("models/yolov8n.pt", backend=target.backend, device=target)
+```
+
+`DeviceInfo` 字段、各后端的 `device` 取值、`predict(device=...)` 校验规则、predict 参数和 C ABI 见 [python/README.md](python/README.md) 的“设备选择”等章节。
 
 GitHub Actions 会为 Windows Python 3.10–3.13 构建带 **CPU + Vulkan** 后端的 wheel（不含 HIP）：版本号取自 Git 标签，每次更新 `main` 自动刷新 Releases 中的 `latest`，推送 `v*` 标签时另建版本 Release，也可从 Actions artifacts 下载。
 
@@ -129,3 +142,4 @@ python -m unittest tests.test_yolocpp -v
 - Vulkan 需要 Vulkan 1.3 驱动；HIP 可用性取决于 ROCm、驱动和具体 gfx 架构。
 - RKNPU 后端仅支持 RK3566/RK3568（AXRKNPU 的 RK3588 编码器仍是占位），且始终 FP16：与 fp32 参考的最大输出差会高于 CPU fp16，检测阈值/精度按 FP16 预期；`--compare` 的 `1e-2` 严格阈值可能返回 2（输出仍会打印，不代表推理失败）。RKNPU 驱动在一次 job 超时后可能处于挂起状态，需要重启板子恢复。
 - Python 的 `classes` 过滤、`agnostic_nms=True` 和自定义 `predictor` 尚未实现。
+- Python 的 `Results.plot()` / `save()` 对 PIL 和 `.ppm` 输入仍按 BGR 处理，存在通道顺序和只读数组问题，详见 [python/README.md](python/README.md) 的“结果”一节。
