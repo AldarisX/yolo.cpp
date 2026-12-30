@@ -1306,12 +1306,30 @@ private:
             const Tensor k_resh = device_->reshape_feature(kh[(size_t)h], Shape({kd, T, 1}));
             const Tensor v_resh = device_->reshape_feature(vh[(size_t)h], Shape({hd, T, 1}));
 
-            // Q^T (normal [T,kd]) is both the QK B operand and the observable qT tensor.
-            Tensor qT = device_->create_tensor(TensorInfo{Shape({T, kd}), DType::Float16});
-            program_->feature_to_normal(q_resh, qT);
-            Buffer qB = device_->allocate(device_->matmul_b_storage_bytes(
-                (uint32_t)T, (uint32_t)kd));
-            program_->pack_matmul_b_transposed(qT, qB);
+            // Q^T (normal [T,kd]) is both the QK B operand and the observable
+            // qT tensor.  When kd == 32 the native MatMul B layout is exactly
+            // the [align32(T)][32] row-major layout: feature_to_normal already
+            // writes the valid rows in that layout.  Allocate the zeroed B
+            // buffer and expose a [T][32] view over it so feature_to_normal
+            // fills qT in place, avoiding a separate pack pass and barrier.
+            Tensor qT;
+            Buffer qB;
+            if (kd == 32 && T % 8 == 0) {
+                qB = device_->allocate(device_->matmul_b_storage_bytes(
+                    (uint32_t)T, (uint32_t)kd));
+                qT = device_->create_tensor(
+                    qB, TensorInfo{Shape({T, kd}), DType::Float16});
+                program_->feature_to_normal(q_resh, qT);
+            } else {
+                qT = device_->create_tensor(
+                    TensorInfo{Shape({T, kd}), DType::Float16});
+                program_->feature_to_normal(q_resh, qT);
+                qB = device_->allocate(device_->matmul_b_storage_bytes(
+                    (uint32_t)T, (uint32_t)kd));
+                // qB is freshly allocated (device memory is zeroed) and the
+                // pack only reads the valid region, so padding stays zero.
+                program_->pack_matmul_b_transposed(qT, qB, true);
+            }
 
             Tensor scores;
             if (qk_conv) {
@@ -1333,11 +1351,28 @@ private:
 
             Tensor v_t = make_feature(T, hd, 1, "attention v transpose");
             program_->transpose_feature(v_resh, v_t);
-            Tensor v_norm = device_->create_tensor(TensorInfo{Shape({hd, T}), DType::Float16});
-            program_->feature_to_normal(v_t, v_norm);
+            // Pad the K dimension to the 32-element K group size used by the
+            // native B layout.  The feature tensor's physical storage already
+            // reserves 32-channel padding (zero from allocation, and the
+            // transpose matmul writes zero into the padded N channels), so a
+            // view with k_pad channels lets feature_to_normal produce the
+            // padded [hd][k_pad] normal directly.  The B pack then has only
+            // full 16x32 blocks and no per-row 16-element K-tail copies.
+            const int k_pad = (T + 31) & ~31;
+            const bool pad_v_k =
+                k_pad != T && T % 16 == 0 && hd % 8 == 0 && k_pad <= 8192;
+            Tensor v_t_pad = pad_v_k
+                ? device_->create_feature_view(
+                      v_t.buffer(), Shape({k_pad, hd, 1}))
+                : v_t;
+            Tensor v_norm = device_->create_tensor(TensorInfo{
+                Shape({hd, pad_v_k ? k_pad : T}), DType::Float16});
+            program_->feature_to_normal(v_t_pad, v_norm);
             Buffer vB = device_->allocate(device_->matmul_b_storage_bytes(
-                (uint32_t)hd, (uint32_t)T));
-            program_->pack_matmul_b_transposed(v_norm, vB);
+                (uint32_t)hd, (uint32_t)(pad_v_k ? k_pad : T)));
+            // vB is freshly allocated (device memory is zeroed) and the pack
+            // only reads the valid region, so the padding stays zero.
+            program_->pack_matmul_b_transposed(v_norm, vB, true);
 
             const Tensor out_grid = device_->create_feature_channel_view(
                 flat.buffer(), Shape({hd, H, W}), (uint32_t)(h * hd));
