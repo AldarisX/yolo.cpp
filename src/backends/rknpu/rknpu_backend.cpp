@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -98,14 +99,40 @@ bool scaled_silu_requested() {
     return enabled;
 }
 
-struct ProgramChunk {
+struct ExecutionStep {
+    enum class Kind { Program, HostQuantize, HostDequantize };
+    Kind kind = Kind::Program;
     std::unique_ptr<rknpu::Program> program;
     std::string label;
+    int node_idx = -1;
+};
+
+// One convolution selected for the experimental dynamic W8A8 path. The
+// INT8 convolution itself runs on the NPU; per-inference activation range and
+// quantization plus the FP32 dequantization/bias/SiLU happen on the host
+// between NPU submissions.
+struct QuantConv {
+    int node_idx = -1;
+    int in_tid = -1;
+    int out_tid = -1;
+    Buffer weight_i8;
+    Buffer input_i8;
+    Buffer output_i32;
+    rknpu::Int8Conv2dAttrs attrs;
+    std::vector<float> wscale;
+    std::vector<std::int32_t> wsum;
+    std::vector<std::int32_t> wtap;
+    std::vector<float> bias;
+    Tensor input_feature;
+    Tensor output_feature;
+    bool silu = false;
+    float ascale = 1.f;
+    int azp = 0;
 };
 
 class RknpuBackend final : public Backend {
 public:
-    RknpuBackend() {
+    explicit RknpuBackend(QuantMode quant = QuantMode::None) : quant_(quant) {
         const char* node = getenv("YOLO_RKNPU_NODE");
         if (node && *node) device_ = std::make_unique<rknpu::Device>(rknpu::Device::open(node));
         else device_ = std::make_unique<rknpu::Device>(rknpu::Device::open());
@@ -131,6 +158,8 @@ public:
         input_compact_ = Buffer();
         input_is_compact_ = false;
         scaled_silu_enabled_ = scaled_silu_requested() && device_->supports_scaled_silu();
+        quant_nodes_.clear();
+        quant_conv_.clear();
 
         const int nn = (int)m.g.nodes.size();
         producer_.assign(m.tensors.size(), -1);
@@ -158,6 +187,7 @@ public:
                 fprintf(stderr, "\n");
             }
         }
+        select_quant_nodes(m, handled);
         plan_concat_aliasing(m, handled);
         plan_residual_fusion(m, handled);
         plan_silu_scale_propagation(m, handled);
@@ -186,7 +216,9 @@ public:
             slots_[(size_t)in_tid].feature = t;
         }
 
-        name_ = std::string("rknpu (") + rknpu::to_string(device_->info().soc) + ", fp16)";
+        name_ = std::string("rknpu (") + rknpu::to_string(device_->info().soc) + ", " +
+                (quant_ == QuantMode::W8A8 ? "w8a8)" : "fp16)");
+        prepare_quant_weights(m);
 
         programs_.clear();
         program_ = nullptr;
@@ -211,7 +243,18 @@ public:
             e += chunk_size;
         }
         for (int i = 0; i < nn; i++) {
-            if (is_chunk_start[(size_t)i])
+            const bool quant = quant_nodes_.count(i) && !handled[(size_t)i] &&
+                               !fused_add_nodes_.count(i);
+            if (quant) {
+                try {
+                    lower_conv_int8(m, i);
+                } catch (const rknpu::Error& e) {
+                    fail(strfmt("rknpu: node %s (w8a8): %s", m.g.nodes[(size_t)i].name.c_str(),
+                                e.what()));
+                }
+                continue;
+            }
+            if (is_chunk_start[(size_t)i] || program_ == nullptr)
                 start_program(strfmt("%d:%s", i, m.g.nodes[(size_t)i].name.c_str()));
             if (handled[(size_t)i]) {
                 for (const AttentionInfo& a : attns) {
@@ -236,7 +279,10 @@ public:
         }
 
         programs_.erase(std::remove_if(programs_.begin(), programs_.end(),
-                                       [](const ProgramChunk& c) { return c.program->empty(); }),
+                                       [](const ExecutionStep& c) {
+                                           return c.kind == ExecutionStep::Kind::Program &&
+                                                  (!c.program || c.program->empty());
+                                       }),
                         programs_.end());
         program_ = nullptr;
         if (programs_.empty()) fail("rknpu: graph lowered to an empty program");
@@ -274,6 +320,27 @@ public:
         double total = 0;
         for (auto& c : programs_) {
             const auto t0 = std::chrono::steady_clock::now();
+            if (c.kind == ExecutionStep::Kind::HostQuantize) {
+                host_quantize_node(c.node_idx);
+                if (trace) {
+                    const double ms = std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() - t0)
+                                          .count();
+                    fprintf(stderr, "rknpu host quant %8.2f ms  %s\n", ms, c.label.c_str());
+                }
+                continue;
+            }
+            if (c.kind == ExecutionStep::Kind::HostDequantize) {
+                host_dequantize_node(c.node_idx);
+                if (trace) {
+                    const double ms = std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() - t0)
+                                          .count();
+                    fprintf(stderr, "rknpu host dequant %8.2f ms  %s\n", ms, c.label.c_str());
+                }
+                continue;
+            }
+            if (!c.program) fail("rknpu: program step has no program");
             c.program->submit();
             const double ms = std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - t0)
@@ -577,10 +644,11 @@ private:
     // ---- lowering
 
     void start_program(const std::string& label) {
-        ProgramChunk chunk;
-        chunk.program = std::make_unique<rknpu::Program>(*device_);
-        chunk.label = label;
-        programs_.push_back(std::move(chunk));
+        ExecutionStep step;
+        step.kind = ExecutionStep::Kind::Program;
+        step.program = std::make_unique<rknpu::Program>(*device_);
+        step.label = label;
+        programs_.push_back(std::move(step));
         program_ = programs_.back().program.get();
     }
 
@@ -677,7 +745,7 @@ private:
                     if (!ok) break;
                     const int base_tid = sp.in[0];
                     const int pb = base_tid >= 0 ? producer_[(size_t)base_tid] : -1;
-                    if (pb < 0 || handled[(size_t)pb] ||
+                    if (pb < 0 || handled[(size_t)pb] || quant_nodes_.count(pb) ||
                         !concat_alias_producer(m.g.nodes[(size_t)pb].op) ||
                         (m.g.nodes[(size_t)pb].op == Op::Conv &&
                          m.g.nodes[(size_t)pb].conv.groups != 1)) {
@@ -720,7 +788,7 @@ private:
                     for (size_t j = 0; j < nouts; j++) consumed[i + j] = 1;
                     channels = off;
                 } else {
-                    if (p < 0 || handled[(size_t)p] ||
+                    if (p < 0 || handled[(size_t)p] || quant_nodes_.count(p) ||
                         !concat_alias_producer(m.g.nodes[(size_t)p].op) ||
                         (m.g.nodes[(size_t)p].op == Op::Conv &&
                          m.g.nodes[(size_t)p].conv.groups != 1) ||
@@ -775,7 +843,7 @@ private:
                 const int res_tid = nd.in[(size_t)(1 - side)];
                 if (conv_tid < 0 || res_tid < 0) continue;
                 const int ci = producer_[(size_t)conv_tid];
-                if (ci < 0 || handled[(size_t)ci]) continue;
+                if (ci < 0 || handled[(size_t)ci] || quant_nodes_.count(ci)) continue;
                 const Node& cn = m.g.nodes[(size_t)ci];
                 if (cn.op != Op::Conv || cn.out.size() != 1 ||
                     cn.out[0] != conv_tid)
@@ -850,6 +918,7 @@ private:
             if (handled[(size_t)i]) continue;
             const Node& nd = m.g.nodes[(size_t)i];
             if (nd.op != Op::Conv || nd.conv.act != 1) continue;
+            if (quant_nodes_.count(i)) continue;
             if (fused_conv_node_.count(i) || nd.out.empty()) continue;
             if (is_channel_tiled(nd)) continue;
             const int tid = nd.out[0];
@@ -860,7 +929,7 @@ private:
             if (observable[(size_t)tid]) continue;
             if (consumers_[(size_t)tid].size() != 1) continue;
             const int ci = consumers_[(size_t)tid][0];
-            if (ci < 0 || handled[(size_t)ci]) continue;
+            if (ci < 0 || handled[(size_t)ci] || quant_nodes_.count(ci)) continue;
             const Node& cn = m.g.nodes[(size_t)ci];
             if (cn.op != Op::Conv || cn.in.empty() || cn.out.empty() ||
                 cn.in[0] != tid)
@@ -869,6 +938,256 @@ private:
             scaled_silu_keep_.insert(i);
             conv_input_restore_.insert(ci);
         }
+    }
+
+    // ---- experimental dynamic W8A8 (RK3588)
+
+    void select_quant_nodes(Model& m, const std::vector<char>& handled) {
+        if (quant_ != QuantMode::W8A8) return;
+        if (!device_->supports_int8_conv2d())
+            fail("rknpu: W8A8 requires an NPU with INT8 convolution support");
+        const char* off = getenv("YOLO_RKNPU_I8");
+        if (off && *off && atoi(off) == 0) return;
+
+        const int nn = (int)m.g.nodes.size();
+        for (int i = 0; i < nn; i++) {
+            if (handled[(size_t)i]) continue;
+            const Node& nd = m.g.nodes[(size_t)i];
+            if (nd.op != Op::Conv || nd.in.size() < 2 || nd.out.size() != 1) continue;
+            const ConvAttrs a = nd.conv;
+            if (a.groups != 1 || a.kh != 3 || a.kw != 3 || a.sh != a.sw ||
+                a.sh < 1 || a.sh > 2 || a.ph != 1 || a.pw != 1 || a.dh != 1 || a.dw != 1)
+                continue;
+            if (nd.name.find("Detect") != std::string::npos) continue;
+            const TensorDesc in = m.D(nd.in[0]);
+            const TensorDesc od = m.D(nd.out[0]);
+            if (in.n != 1 || od.n != 1 || in.c <= 0 || od.c <= 0 || in.h < 4 || in.w <= 0 ||
+                in.c > 4096 || od.c > 4096 || in.w > 2047 || in.h > 8191)
+                continue;
+            // The compact C=3 first layer keeps its dedicated FP16 path. A
+            // normal graph input or an intermediate Feature is fine.
+            if (nd.in[0] == m.input_tid && in.c == 3) continue;
+            QuantConv q;
+            q.node_idx = i;
+            q.in_tid = nd.in[0];
+            q.out_tid = nd.out[0];
+            q.attrs.h = (uint32_t)in.h;
+            q.attrs.w = (uint32_t)in.w;
+            q.attrs.cin = (uint32_t)in.c;
+            q.attrs.cout = (uint32_t)od.c;
+            q.attrs.kernel = (uint32_t)a.kh;
+            q.attrs.stride = (uint32_t)a.sh;
+            q.attrs.pad_top = q.attrs.pad_bottom = (uint32_t)a.ph;
+            q.attrs.pad_left = q.attrs.pad_right = (uint32_t)a.pw;
+            q.silu = a.act == 1;
+            quant_nodes_.insert(i);
+            quant_conv_.emplace(i, std::move(q));
+        }
+    }
+
+    void prepare_quant_weights(Model& m) {
+        std::vector<int> dropped;
+        for (auto& entry : quant_conv_) {
+            const int node_idx = entry.first;
+            QuantConv& q = entry.second;
+            const Node& nd = m.g.nodes[(size_t)node_idx];
+            const ConvAttrs a = nd.conv;
+            const TensorDesc in = m.D(nd.in[0]);
+            const TensorDesc od = m.D(nd.out[0]);
+            const std::vector<float>& w = m.T(nd.in[1]).host;
+            const std::size_t w_elems =
+                (std::size_t)od.c * (std::size_t)in.c * (std::size_t)a.kh * (std::size_t)a.kw;
+            if (w.size() != w_elems)
+                fail(strfmt("rknpu: W8A8 weight size for node %s does not match N*C*K*K",
+                            nd.name.c_str()));
+            if (nd.in.size() > 2) {
+                const std::vector<float>& b = m.T(nd.in[2]).host;
+                if (b.size() < (std::size_t)od.c)
+                    fail(strfmt("rknpu: W8A8 bias size for node %s is too small",
+                                nd.name.c_str()));
+                q.bias.assign(b.begin(), b.begin() + od.c);
+            } else {
+                q.bias.assign((std::size_t)od.c, 0.f);
+            }
+            std::vector<std::int8_t> qw(w.size());
+            q.wscale.assign((std::size_t)od.c, 1.f);
+            q.wsum.assign((std::size_t)od.c, 0);
+            q.wtap.assign((std::size_t)od.c * (std::size_t)a.kh * (std::size_t)a.kw, 0);
+            const std::size_t per = (std::size_t)in.c * a.kh * a.kw;
+            for (int o = 0; o < od.c; o++) {
+                float amax = 0.f;
+                for (std::size_t k = 0; k < per; k++)
+                    amax = std::max(amax, std::fabs(w[(std::size_t)o * per + k]));
+                const float scale = amax > 0.f ? amax / 127.f : 1.f;
+                q.wscale[(std::size_t)o] = scale;
+                std::int64_t sum = 0;
+                for (std::size_t k = 0; k < per; k++) {
+                    long v = std::lround(w[(std::size_t)o * per + k] / scale);
+                    v = std::max<long>(-127, std::min<long>(127, v));
+                    qw[(std::size_t)o * per + k] = (std::int8_t)v;
+                    sum += v;
+                }
+                q.wsum[(std::size_t)o] = (std::int32_t)sum;
+                const std::size_t taps = (std::size_t)a.kh * (std::size_t)a.kw;
+                for (std::size_t ic = 0; ic < (std::size_t)in.c; ic++) {
+                    for (std::size_t t = 0; t < taps; t++) {
+                        q.wtap[(std::size_t)o * taps + t] +=
+                            (std::int32_t)qw[(std::size_t)o * per + ic * taps + t];
+                    }
+                }
+            }
+            const std::vector<std::int8_t> packed =
+                device_->pack_conv_weight_int8(qw, (uint32_t)od.c, (uint32_t)in.c,
+                                               (uint32_t)a.kh);
+            q.weight_i8 = device_->allocate(device_->int8_conv_weight_storage_bytes(
+                (uint32_t)od.c, (uint32_t)in.c, (uint32_t)a.kh));
+            q.weight_i8.write(packed.data(), packed.size());
+            q.input_i8 = device_->allocate(
+                device_->int8_feature_storage_bytes((uint32_t)in.c, (uint32_t)in.h,
+                                                    (uint32_t)in.w));
+            q.output_i32 = device_->allocate(device_->int32_feature_storage_bytes(
+                (uint32_t)od.c, (uint32_t)od.h, (uint32_t)od.w));
+            // Preflight the tiler with no work submitted. Shapes the INT8
+            // encoder cannot tile safely stay on the FP16 path.
+            try {
+                rknpu::Program probe(*device_);
+                probe.conv2d_int8(q.input_i8, q.weight_i8, q.output_i32, q.attrs);
+            } catch (const rknpu::Error& e) {
+                if (e.code() == rknpu::ErrorCode::Unsupported ||
+                    e.code() == rknpu::ErrorCode::InvalidArgument) {
+                    dropped.push_back(node_idx);
+                    continue;
+                }
+                throw;
+            }
+        }
+        for (int node_idx : dropped) {
+            quant_nodes_.erase(node_idx);
+            quant_conv_.erase(node_idx);
+        }
+        if (quant_ == QuantMode::W8A8) {
+            fprintf(stderr, "rknpu i8: %zu conv node(s) use dynamic UINT8 x INT8 with host boundaries",
+                    quant_conv_.size());
+            if (!dropped.empty())
+                fprintf(stderr, " (%zu kept in FP16: unsupported INT8 shape)", dropped.size());
+            fprintf(stderr, "\n");
+        }
+    }
+
+    void push_host_step(ExecutionStep::Kind kind, int node_idx, const std::string& label) {
+        ExecutionStep step;
+        step.kind = kind;
+        step.label = label;
+        step.node_idx = node_idx;
+        programs_.push_back(std::move(step));
+    }
+
+    void lower_conv_int8(Model& m, int node_idx) {
+        const auto it = quant_conv_.find(node_idx);
+        if (it == quant_conv_.end()) fail("rknpu: W8A8 node has no prepared state");
+        QuantConv& q = it->second;
+        const Node& nd = m.g.nodes[(size_t)node_idx];
+        q.input_feature = feature_of(q.in_tid);
+        q.output_feature = alloc_feature_slot(q.out_tid);
+
+        // Finish the FP16 prefix, quantize this node's input on the host, run
+        // the INT8 convolution as its own NPU job, then dequantize its raw
+        // INT32 result into the ordinary FP16 Feature slot.
+        program_ = nullptr;
+        push_host_step(ExecutionStep::Kind::HostQuantize, node_idx,
+                       strfmt("%d:%s i8-quant", node_idx, nd.name.c_str()));
+        start_program(strfmt("%d:%s i8-conv", node_idx, nd.name.c_str()));
+        program_->conv2d_int8(q.input_i8, q.weight_i8, q.output_i32, q.attrs);
+        program_ = nullptr;
+        push_host_step(ExecutionStep::Kind::HostDequantize, node_idx,
+                       strfmt("%d:%s i8-dequant", node_idx, nd.name.c_str()));
+    }
+
+    void host_quantize_node(int node_idx) {
+        QuantConv& q = quant_conv_.at(node_idx);
+        const TensorDesc in = model_->D(q.in_tid);
+        const std::vector<float> values = device_->read_feature(q.input_feature);
+        const std::size_t elems = (std::size_t)in.elems();
+        if (values.size() != elems || elems == 0)
+            fail("rknpu: W8A8 input feature size does not match the logical tensor");
+        float mn = values[0], mx = values[0];
+        for (std::size_t i = 1; i < elems; i++) {
+            mn = std::min(mn, values[i]);
+            mx = std::max(mx, values[i]);
+        }
+        const float lo = std::min(0.f, mn);
+        const float hi = std::max(0.f, mx);
+        float ascale = (hi - lo) / 255.f;
+        if (!(ascale > 1e-20f)) ascale = 1.f;
+        int azp = (int)std::llround(-lo / ascale);
+        azp = std::max(0, std::min(255, azp));
+        q.ascale = ascale;
+        q.azp = azp;
+        const float inv = 1.f / ascale;
+        const float zp_f = (float)azp;
+        std::vector<std::int8_t> qx(elems);
+        for (std::size_t i = 0; i < elems; i++) {
+            int qv = (int)std::nearbyintf(values[i] * inv + zp_f);
+            qv = std::max(0, std::min(255, qv));
+            qx[i] = (std::int8_t)(qv - 128);
+        }
+        const std::vector<std::int8_t> packed =
+            device_->pack_int8_feature_nchw(qx, (uint32_t)in.c, (uint32_t)in.h,
+                                            (uint32_t)in.w);
+        q.input_i8.write(packed.data(), packed.size());
+    }
+
+    void host_dequantize_node(int node_idx) {
+        QuantConv& q = quant_conv_.at(node_idx);
+        const TensorDesc od = model_->D(q.out_tid);
+        const std::vector<std::int32_t> acc = device_->unpack_int32_feature_nchw(
+            q.output_i32, (uint32_t)od.c, (uint32_t)od.h, (uint32_t)od.w);
+        const std::size_t plane = (std::size_t)od.h * (std::size_t)od.w;
+        const int k = (int)q.attrs.kernel;
+        const int stride = (int)q.attrs.stride;
+        const int taps = k * k;
+        const std::uint32_t full_mask = (1u << taps) - 1u;
+        std::vector<std::uint32_t> masks(plane, full_mask);
+        for (int oy = 0; oy < od.h; oy++) {
+            for (int ox = 0; ox < od.w; ox++) {
+                std::uint32_t mask = 0;
+                for (int ky = 0; ky < k; ky++) {
+                    const int iy = oy * stride - (int)q.attrs.pad_top + ky;
+                    if (iy < 0 || iy >= (int)q.attrs.h) continue;
+                    for (int kx = 0; kx < k; kx++) {
+                        const int ix = ox * stride - (int)q.attrs.pad_left + kx;
+                        if (ix >= 0 && ix < (int)q.attrs.w) {
+                            mask |= 1u << (ky * k + kx);
+                        }
+                    }
+                }
+                masks[(std::size_t)oy * (std::size_t)od.w + (std::size_t)ox] = mask;
+            }
+        }
+        std::vector<float> out(acc.size());
+        for (int o = 0; o < od.c; o++) {
+            const float scale = q.ascale * q.wscale[(std::size_t)o];
+            const float bias = q.bias.empty() ? 0.f : q.bias[(std::size_t)o];
+            for (std::size_t i = 0; i < plane; i++) {
+                std::int32_t live_sum = q.wsum[(std::size_t)o];
+                const std::uint32_t mask = masks[i];
+                if (mask != full_mask) {
+                    live_sum = 0;
+                    for (int t = 0; t < taps; t++) {
+                        if (mask & (1u << t))
+                            live_sum += q.wtap[(std::size_t)o * (std::size_t)taps + (std::size_t)t];
+                    }
+                }
+                const std::int64_t shift =
+                    (std::int64_t)(q.azp - 128) * (std::int64_t)live_sum;
+                float v = (float)((std::int64_t)acc[(std::size_t)o * plane + i] - shift) *
+                              scale +
+                          bias;
+                if (q.silu) v = v / (1.f + std::exp(-v));
+                out[(std::size_t)o * plane + i] = v;
+            }
+        }
+        device_->write_feature(q.output_feature, out);
     }
 
     void lower_attention(Model& m, const AttentionInfo& a) {
@@ -1315,7 +1634,7 @@ private:
     }
 
     std::unique_ptr<rknpu::Device> device_;
-    std::vector<ProgramChunk> programs_;
+    std::vector<ExecutionStep> programs_;
     rknpu::Program* program_ = nullptr;  // program currently being lowered into
     Model* model_ = nullptr;
     std::string name_ = "rknpu (fp16)";
@@ -1334,6 +1653,9 @@ private:
     std::map<int, int> fused_conv_out_to_add_out_;
     std::set<int> scaled_silu_keep_;
     std::set<int> conv_input_restore_;
+    QuantMode quant_ = QuantMode::None;
+    std::set<int> quant_nodes_;
+    std::map<int, QuantConv> quant_conv_;
     Buffer input_compact_;
     bool input_is_compact_ = false;
     bool scaled_silu_enabled_ = false;
@@ -1342,10 +1664,14 @@ private:
 
 }  // namespace
 
-std::unique_ptr<Backend> make_rknpu_backend() { return std::make_unique<RknpuBackend>(); }
+std::unique_ptr<Backend> make_rknpu_backend(QuantMode quant) {
+    return std::make_unique<RknpuBackend>(quant);
+}
 
 
-static std::unique_ptr<Backend> create_rknpu_backend(const BackendOptions&) { return make_rknpu_backend(); }
+static std::unique_ptr<Backend> create_rknpu_backend(const BackendOptions& options) {
+    return make_rknpu_backend(options.quant);
+}
 
 static std::vector<DeviceInfo> list_rknpu_devices() {
     DeviceInfo d;

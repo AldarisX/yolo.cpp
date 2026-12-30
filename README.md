@@ -120,7 +120,7 @@ model = yolocpp.YOLO("models/yolov8n.pt", backend=target.backend, device=target)
 ## 已知限制
 
 - 只支持 detect 头，输入尺寸固定为 640x640；`.pt` 的 ZIP 条目仅支持 `STORED`。
-- INT8 为实验性功能，不建议使用。
+- INT8 为实验性功能，不建议使用；RKNPU W8A8 仅在 RK3588 上提供，激活量化/反量化在主机侧执行，耗时可能高于 FP16。
 - RKNPU 支持 RK3566/RK3588，始终使用 FP16；`--compare` 的严格阈值可能返回 2，驱动任务超时后可能需要重启设备。
 - Python 的 `classes` 过滤、`agnostic_nms=True` 和自定义 `predictor` 尚未实现。
 - Python 的 `Results.plot()` / `save()` 对 PIL 和 `.ppm` 输入仍按 BGR 处理，存在通道顺序和只读数组问题，详见 [python/README.md](python/README.md) 的“结果”一节。
