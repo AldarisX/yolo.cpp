@@ -189,6 +189,12 @@ if(BUILD_TESTING)
     add_test(NAME test_rknpu_i8 COMMAND test_rknpu_i8)
     set_tests_properties(test_rknpu_i8 PROPERTIES SKIP_RETURN_CODE 77)
   endif()
+  if(YOLO_HAS_RKNPU)
+    add_executable(test_rknpu_channels tests/test_rknpu_channels.cpp)
+    target_link_libraries(test_rknpu_channels PRIVATE yolo_core)
+    add_test(NAME test_rknpu_channels COMMAND test_rknpu_channels)
+    set_tests_properties(test_rknpu_channels PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 endif()
 
 # --------------------------------------------------------- distributable output

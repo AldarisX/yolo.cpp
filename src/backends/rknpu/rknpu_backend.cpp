@@ -446,6 +446,28 @@ private:
         return t;
     }
 
+    // Allocate a hardware-aligned activation parent and expose only the
+    // logical channel prefix as the graph tensor.  Used for dense Conv outputs
+    // whose channel count is not a multiple of four (for example a Detect
+    // class branch with nc=14 in a self-trained model).
+    Tensor alloc_padded_feature_slot(int tid, int padded_c) {
+        if (prebuilt_slot_.count(tid) || fused_conv_out_to_add_out_.count(tid))
+            fail("rknpu: padded-channel output conflicts with a planned alias/fusion");
+        const TensorDesc& d = model_->D(tid);
+        if (d.n != 1) fail("rknpu: batch size other than 1 is not supported");
+        if (padded_c < d.c || padded_c % 4 != 0)
+            fail("rknpu: invalid padded output channel count");
+        Tensor parent = make_feature(padded_c, d.h, d.w, "activation padded");
+        Tensor view = device_->create_feature_channel_view(
+            parent.buffer(), Shape({d.c, d.h, d.w}), 0);
+        Slot& s = slots_[(size_t)tid];
+        s.kind = Slot::Kind::Feature;
+        s.feature = view;
+        s.pieces.clear();
+        s.read_scale = 1.f;
+        return parent;
+    }
+
     const Tensor& feature_of(int tid) const {
         const Slot& s = slots_[(size_t)tid];
         if (s.kind != Slot::Kind::Feature)
@@ -855,6 +877,7 @@ private:
                 if (cn.conv.groups != 1) continue;
                 const TensorDesc cin = m.D(cn.in[0]);
                 const TensorDesc cout = m.D(conv_tid);
+                if (cout.c % 4 != 0) continue;
                 // Keep the compact C=3, low-channel (C=8/N=4 wrappers) and CNA
                 // channel-tiling paths out of the fusion; their final output is
                 // not a single conv/converter task.
@@ -962,7 +985,8 @@ private:
             const TensorDesc in = m.D(nd.in[0]);
             const TensorDesc od = m.D(nd.out[0]);
             if (in.n != 1 || od.n != 1 || in.c <= 0 || od.c <= 0 || in.h < 4 || in.w <= 0 ||
-                in.c > 4096 || od.c > 4096 || in.w > 2047 || in.h > 8191)
+                in.c > 4096 || od.c > 4096 || in.w > 2047 || in.h > 8191 ||
+                in.c % 4 != 0 || od.c % 4 != 0)
                 continue;
             // The compact C=3 first layer keeps its dedicated FP16 path. A
             // normal graph input or an intermediate Feature is fine.
@@ -1527,6 +1551,21 @@ private:
         // The library packs host FP32 weights for the active SoC, applies its
         // input-channel tiling internally, and handles bias and fused SiLU.
         const Tensor in_feat = feature_of(nd.in[0]);
+        if (oc % 4 != 0) {
+            if (attrs.depthwise)
+                fail("rknpu: depthwise convolution output channels must be a multiple of 4");
+            if (fused != fused_conv_node_.end())
+                fail("rknpu: padded-channel convolution cannot be fused with residual Add");
+            const int n_pad = ((oc + 15) / 16) * 16;
+            const std::size_t per = (std::size_t)wt.desc.h * (std::size_t)wt.desc.w;
+            std::vector<float> pad_w((std::size_t)n_pad * per, 0.f);
+            std::vector<float> pad_b((std::size_t)n_pad, 0.f);
+            std::copy(w_host->begin(), w_host->begin() + (std::size_t)oc * per, pad_w.begin());
+            std::copy(b_host->begin(), b_host->begin() + oc, pad_b.begin());
+            const Tensor parent = alloc_padded_feature_slot(nd.out[0], n_pad);
+            program_->conv2d(in_feat, pad_w, pad_b, parent, attrs);
+            return;
+        }
         const Tensor out = alloc_feature_slot(nd.out[0]);
         if (fused != fused_conv_node_.end()) {
             const Tensor residual = feature_of(fused->second.residual_tid);
