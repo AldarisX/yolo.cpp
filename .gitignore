@@ -4,6 +4,8 @@ build-hip*/
 build-onednn*/
 build-vk/
 build-cpu/
+build-rk3588/
+build-vulkan/
 dist/
 *.egg-info/
 models/

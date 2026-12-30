@@ -83,7 +83,7 @@ AArch64 以 Armv8.2-A + FEAT_FP16 为最低目标；`--fp16` 默认使用原生 
 - AArch64：Armv8.2-A + FEAT_FP16（Cortex-A55 或更高）。
 - Vulkan：Vulkan 1.3 驱动。
 - HIP：ROCm 环境及受支持的 GPU 架构。
-- RKNPU：RK3566 / RK3568，Linux AArch64。
+- RKNPU：RK3566 / RK3588，Linux AArch64。
 
 ## Python
 
@@ -117,28 +117,10 @@ model = yolocpp.YOLO("models/yolov8n.pt", backend=target.backend, device=target)
 
 `DeviceInfo` 字段、各后端的 `device` 取值、`predict(device=...)` 校验规则、predict 参数和 C ABI 见 [python/README.md](python/README.md) 的“设备选择”等章节。
 
-GitHub Actions 会为 Windows Python 3.10–3.13 构建带 **CPU + Vulkan** 后端的 wheel（不含 HIP）：版本号取自 Git 标签，每次更新 `main` 自动刷新 Releases 中的 `latest`，推送 `v*` 标签时另建版本 Release，也可从 Actions artifacts 下载。
-
-## 验证
-
-```powershell
-.\build\Release\yolo.exe --model models\yolov8n.pt --backend vulkan --compare
-ctest --test-dir build -C Release --output-on-failure
-python -m unittest tests.test_yolocpp -v
-```
-
-- `.\tools\regress.ps1`：逐层回归，需要带 Ultralytics 的 Python。
-- `python tools\validate_pictures.py --pictures .\pictures --cooldown 5`：Vulkan 图片目录精度对比。
-- `python tools\bench_folder.py models\yolov8n.pt .\images 2`：CPU 与 Vulkan 0/1 的目录吞吐基准。
-
-## 调试
-
-常用设置：`YOLO_INFO=1`、`YOLO_TRACE=1`、`YOLO_CPU=neon`（x86 为 `avx512|avx2|sse4.2`）、`YOLO_CPU_F16_ACC=0`、`YOLO_VK_DEVICE=<n|name>`、`YOLO_VK_F16_ACC=0`、`YOLO_VK_WINO=auto|off|43`、`YOLO_VK_COOPMAT=1`、`YOLO_VK_SUBGROUP=0|32|64`、`YOLO_CPU_WINO=23|43`、`YOLO_HIP_CONV=im2col|hipdnn`、`YOLO_RKNPU_NODE=/dev/dri/card1`、`YOLO_RKNPU_CHUNK=<每 job 节点数>`、`YOLO_RKNPU_SCALED_SILU=0|1`、`YOLO_RKNPU_TRACE=1`。其他实验/诊断开关以源码中的 `getenv("YOLO_...")` 为准；其中部分会故意改变输出，仅用于计时或归因。
-
 ## 已知限制
 
 - 只支持 detect 头，输入尺寸固定为 640x640；`.pt` 的 ZIP 条目仅支持 `STORED`。
 - INT8 为实验性功能，不建议使用。
-- RKNPU 仅支持 RK3566/RK3568，始终使用 FP16；`--compare` 的严格阈值可能返回 2，驱动任务超时后可能需要重启设备。
+- RKNPU 支持 RK3566/RK3588，始终使用 FP16；`--compare` 的严格阈值可能返回 2，驱动任务超时后可能需要重启设备。
 - Python 的 `classes` 过滤、`agnostic_nms=True` 和自定义 `predictor` 尚未实现。
 - Python 的 `Results.plot()` / `save()` 对 PIL 和 `.ppm` 输入仍按 BGR 处理，存在通道顺序和只读数组问题，详见 [python/README.md](python/README.md) 的“结果”一节。

@@ -130,6 +130,7 @@ public:
         input_host_.clear();
         input_compact_ = Buffer();
         input_is_compact_ = false;
+        scaled_silu_enabled_ = scaled_silu_requested() && device_->supports_scaled_silu();
 
         const int nn = (int)m.g.nodes.size();
         producer_.assign(m.tensors.size(), -1);
@@ -175,7 +176,8 @@ public:
         if (in_desc.n != 1) fail("rknpu: batch size other than 1 is not supported");
         if (in_desc.c == 3) {
             input_is_compact_ = true;
-            input_compact_ = device_->allocate((size_t)in_desc.h * (((size_t)3 * in_desc.w + 3) / 4 * 4) * 2);
+            input_compact_ = device_->allocate(device_->compact_c3_storage_bytes(
+                (uint32_t)in_desc.h, (uint32_t)in_desc.w));
             slots_[(size_t)in_tid].kind = Slot::Kind::InputCompact;
             input_host_.assign((size_t)in_desc.elems(), 0.f);
         } else {
@@ -640,7 +642,7 @@ private:
                 if (tid < 0 || (size_t)tid >= m.g.descs.size()) return false;
                 const TensorDesc d = m.D(tid);
                 if (d.n != 1 || d.h != od.h || d.w != od.w || d.c <= 0 ||
-                    d.c % 4 != 0 || offset < 0 || offset % 4 != 0)
+                    d.c % 16 != 0 || offset < 0 || offset % 16 != 0)
                     return false;
                 if (claimed.count(tid) || alias_claimed_.count(tid) ||
                     prebuilt_slot_.count(tid))
@@ -676,13 +678,15 @@ private:
                     const int base_tid = sp.in[0];
                     const int pb = base_tid >= 0 ? producer_[(size_t)base_tid] : -1;
                     if (pb < 0 || handled[(size_t)pb] ||
-                        !concat_alias_producer(m.g.nodes[(size_t)pb].op)) {
+                        !concat_alias_producer(m.g.nodes[(size_t)pb].op) ||
+                        (m.g.nodes[(size_t)pb].op == Op::Conv &&
+                         m.g.nodes[(size_t)pb].conv.groups != 1)) {
                         ok = false;
                         break;
                     }
                     const TensorDesc bd = m.D(base_tid);
                     if (bd.n != 1 || bd.h != od.h || bd.w != od.w || bd.c <= 0 ||
-                        bd.c % 4 != 0) {
+                        bd.c % 16 != 0) {
                         ok = false;
                         break;
                     }
@@ -690,7 +694,7 @@ private:
                     for (int out_tid : sp.out) {
                         const TensorDesc d = m.D(out_tid);
                         if (d.n != 1 || d.h != od.h || d.w != od.w || d.c <= 0 ||
-                            d.c % 4 != 0) {
+                            d.c % 16 != 0) {
                             ok = false;
                             break;
                         }
@@ -718,6 +722,8 @@ private:
                 } else {
                     if (p < 0 || handled[(size_t)p] ||
                         !concat_alias_producer(m.g.nodes[(size_t)p].op) ||
+                        (m.g.nodes[(size_t)p].op == Op::Conv &&
+                         m.g.nodes[(size_t)p].conv.groups != 1) ||
                         !claim(tid, channels)) {
                         ok = false;
                         break;
@@ -728,15 +734,12 @@ private:
             if (!ok || channels != od.c) continue;
 
             Tensor cat = make_feature(od.c, od.h, od.w, "concat alias");
-            const std::uint64_t plane_bytes =
-                ((static_cast<std::uint64_t>(od.h) * od.w + 3u) & ~3u) * 8u;
             for (const Entry& e : entries) {
                 const TensorDesc d = m.D(e.tid);
-                const std::size_t offset = static_cast<std::size_t>(
-                    (static_cast<std::uint64_t>(e.channel) / 4u) * plane_bytes);
                 prebuilt_slot_.emplace(
-                    e.tid, device_->create_feature_view(cat.buffer(), Shape({d.c, d.h, d.w}),
-                                                         offset));
+                    e.tid, device_->create_feature_channel_view(
+                               cat.buffer(), Shape({d.c, d.h, d.w}),
+                               (uint32_t)e.channel));
                 alias_claimed_.insert(e.tid);
             }
             prebuilt_slot_.emplace(nd.out[0], cat);
@@ -751,6 +754,7 @@ private:
     // directly (and can write a concat alias view). YOLO_RKNPU_FUSE_ADD=0
     // disables this for A/B.
     void plan_residual_fusion(Model& m, const std::vector<char>& handled) {
+        if (!device_->supports_conv2d_add()) return;
         const char* env = getenv("YOLO_RKNPU_FUSE_ADD");
         if (env && *env && atoi(env) == 0) return;
         const int nn = (int)m.g.nodes.size();
@@ -826,7 +830,7 @@ private:
     // one FP16 rounding step. Only direct Conv->Conv pairs are propagated;
     // concat/split/residual consumers keep the restore Mul.
     void plan_silu_scale_propagation(Model& m, const std::vector<char>& handled) {
-        if (!scaled_silu_requested()) return;
+        if (!scaled_silu_enabled_) return;
         std::vector<char> observable(m.g.descs.size(), 0);
         for (int tid : m.g.outputs)
             if (tid >= 0 && (size_t)tid < observable.size()) observable[(size_t)tid] = 1;
@@ -876,25 +880,24 @@ private:
         const int nh = a.nh, kd = a.kd, hd = a.hd;
 
         const Tensor& qkv = feature_of(view.in[0]);
-        const std::uint64_t qkv_plane_bytes =
-            ((static_cast<std::uint64_t>(H) * W + 3u) & ~3u) * 8u;
 
         // Per-head q/k/v views into the head-major qkv Feature. The channel
-        // offsets are multiples of 4, so no Split copy is needed.
+        // offsets are multiples of 16, so no Split copy is needed and the
+        // view works for any SoC channel atom.
         std::vector<Tensor> qh, kh, vh;
         qh.reserve((size_t)nh);
         kh.reserve((size_t)nh);
         vh.reserve((size_t)nh);
         for (int h = 0; h < nh; h++) {
-            const std::uint64_t q_ch = static_cast<std::uint64_t>(h) * (2 * kd + hd);
-            const std::uint64_t k_ch = q_ch + kd;
-            const std::uint64_t v_ch = q_ch + 2 * kd;
-            qh.push_back(device_->create_feature_view(
-                qkv.buffer(), Shape({kd, H, W}), (q_ch / 4u) * qkv_plane_bytes));
-            kh.push_back(device_->create_feature_view(
-                qkv.buffer(), Shape({kd, H, W}), (k_ch / 4u) * qkv_plane_bytes));
-            vh.push_back(device_->create_feature_view(
-                qkv.buffer(), Shape({hd, H, W}), (v_ch / 4u) * qkv_plane_bytes));
+            const uint32_t q_ch = (uint32_t)(h * (2 * kd + hd));
+            const uint32_t k_ch = q_ch + (uint32_t)kd;
+            const uint32_t v_ch = q_ch + (uint32_t)(2 * kd);
+            qh.push_back(device_->create_feature_channel_view(
+                qkv.buffer(), Shape({kd, H, W}), q_ch));
+            kh.push_back(device_->create_feature_channel_view(
+                qkv.buffer(), Shape({kd, H, W}), k_ch));
+            vh.push_back(device_->create_feature_channel_view(
+                qkv.buffer(), Shape({hd, H, W}), v_ch));
         }
 
         // The qkv Reshape is just a view of the conv output.
@@ -943,6 +946,12 @@ private:
         Conv2dAttrs mm_conv;
         mm_conv.kernel = 1;
         mm_conv.stride = 1;
+        // Reusing MatMul B weights as 1x1 conv weights requires a weight layout
+        // match; on some SoCs only the fully aligned shapes qualify.
+        const bool qk_conv = attn_conv &&
+            device_->matmul_b_as_conv_weight_supported((uint32_t)kd, (uint32_t)T);
+        const bool pv_conv = attn_conv &&
+            device_->matmul_b_as_conv_weight_supported((uint32_t)T, (uint32_t)hd);
 
         // All heads and the final concat stay in the current program chunk.
         // A head used to be split into its own job because the old layout
@@ -957,11 +966,12 @@ private:
             // Q^T (normal [T,kd]) is both the QK B operand and the observable qT tensor.
             Tensor qT = device_->create_tensor(TensorInfo{Shape({T, kd}), DType::Float16});
             program_->feature_to_normal(q_resh, qT);
-            Buffer qB = device_->allocate((size_t)T * kd * 2);
+            Buffer qB = device_->allocate(device_->matmul_b_storage_bytes(
+                (uint32_t)T, (uint32_t)kd));
             program_->pack_matmul_b_transposed(qT, qB);
 
             Tensor scores;
-            if (attn_conv) {
+            if (qk_conv) {
                 Tensor scores_grid = make_feature(T, H, W, "attention scores");
                 program_->conv2d(kh[(size_t)h], qB, scores_grid, mm_conv);
                 scores = device_->reshape_feature(scores_grid, Shape({T, T, 1}));
@@ -982,14 +992,14 @@ private:
             program_->transpose_feature(v_resh, v_t);
             Tensor v_norm = device_->create_tensor(TensorInfo{Shape({hd, T}), DType::Float16});
             program_->feature_to_normal(v_t, v_norm);
-            Buffer vB = device_->allocate((size_t)T * hd * 2);
+            Buffer vB = device_->allocate(device_->matmul_b_storage_bytes(
+                (uint32_t)hd, (uint32_t)T));
             program_->pack_matmul_b_transposed(v_norm, vB);
 
-            const Tensor out_grid = device_->create_feature_view(
-                flat.buffer(), Shape({hd, H, W}),
-                (static_cast<std::uint64_t>(h) * hd / 4u) * qkv_plane_bytes);
+            const Tensor out_grid = device_->create_feature_channel_view(
+                flat.buffer(), Shape({hd, H, W}), (uint32_t)(h * hd));
             Tensor out;
-            if (attn_conv) {
+            if (pv_conv) {
                 Tensor probs_t_grid = device_->reshape_feature(probs_t, Shape({T, H, W}));
                 program_->conv2d(probs_t_grid, vB, out_grid, mm_conv);
                 out = device_->reshape_feature(out_grid, Shape({hd, T, 1}));
@@ -1135,20 +1145,14 @@ private:
         attrs.depthwise = (a.groups == in.c && a.groups == oc);
 
         const bool compact_c3 = in.c == 3 && nd.in[0] == m.input_tid;
-        // RK3566 CNA accepts a dense convolution only while W*(C/16-1) <= 2047; above
-        // that its internal data-entry counter overflows and the result is silently
-        // wrong. The vendor path splits input channels (ChannelTile); do the same here
-        // with a device split, per-chunk convolutions and a final partial-sum add.
-        const bool channel_tiled =
-            !compact_c3 && !attrs.depthwise && in.c >= 32 && in.c % 16 == 0 &&
-            (int64_t)in.w * ((in.c / 16) - 1) > 2047;
         const auto fused = fused_conv_node_.find(node_idx);
         // Only the Conv->Conv keep-scaled pairs use the custom LUT: their output
         // scale is folded into the consumer's weights and does not add an extra
         // FP16 rounding. Other SiLU convs stay on the original FP32 intermediate
-        // path to keep accuracy close to the reference.
+        // path to keep accuracy close to the reference. The library reports
+        // whether the active SoC implements this optional path.
         const bool use_scaled_silu =
-            scaled_silu_requested() && attrs.silu && !channel_tiled &&
+            scaled_silu_enabled_ && attrs.silu &&
             fused == fused_conv_node_.end() && od.c % 16 == 0 && od.c <= 8192 &&
             od.h <= 8192 && od.w <= 8192 &&
             scaled_silu_keep_.count(node_idx) != 0;
@@ -1188,118 +1192,28 @@ private:
             b_host = &scaled_b;
         }
 
-        Buffer bias = device_->allocate((size_t)oc * sizeof(float));
-        bias.write(b_host->data(), (size_t)oc * sizeof(float));
-        bias_keep_.push_back(bias);
-
-        if (channel_tiled) {
-            lower_conv_channel_tiled(m, nd, in, od, wt, bt, bias, attrs);
-            return;
-        }
         if (compact_c3) {
             if (!input_is_compact_) fail("compact C=3 input was not allocated");
             const std::vector<uint16_t> packed = device_->pack_conv_weight_c3_fp16(*w_host, (uint32_t)wt.desc.c, attrs.kernel);
             Buffer wb = device_->allocate(packed.size() * sizeof(uint16_t));
             wb.write(packed.data(), packed.size() * sizeof(uint16_t));
             weight_keep_.push_back(wb);
+            Buffer bias = device_->allocate((size_t)oc * sizeof(float));
+            bias.write(b_host->data(), (size_t)oc * sizeof(float));
+            bias_keep_.push_back(bias);
             const Tensor out = alloc_feature_slot(nd.out[0]);
             program_->conv2d_compact_c3(input_compact_, (uint32_t)in.h, (uint32_t)in.w, wb, bias, out, attrs);
             return;
         }
+        // The library packs host FP32 weights for the active SoC, applies its
+        // input-channel tiling internally, and handles bias and fused SiLU.
         const Tensor in_feat = feature_of(nd.in[0]);
-        const Tensor residual = fused != fused_conv_node_.end()
-            ? feature_of(fused->second.residual_tid)
-            : Tensor();
         const Tensor out = alloc_feature_slot(nd.out[0]);
-        if (attrs.depthwise) {
-            const std::vector<uint16_t> packed =
-                device_->pack_depthwise_weight_fp16(*w_host, (uint32_t)wt.desc.c, attrs.kernel);
-            Buffer wb = device_->allocate(packed.size() * sizeof(uint16_t));
-            wb.write(packed.data(), packed.size() * sizeof(uint16_t));
-            weight_keep_.push_back(wb);
-            program_->conv2d(in_feat, wb, bias, out, attrs);
+        if (fused != fused_conv_node_.end()) {
+            const Tensor residual = feature_of(fused->second.residual_tid);
+            program_->conv2d_add(in_feat, *w_host, *b_host, residual, out, attrs);
         } else {
-            const std::vector<uint16_t> packed =
-                device_->pack_conv_weight_fp16(*w_host, (uint32_t)wt.desc.c, (uint32_t)wt.desc.h, attrs.kernel);
-            Buffer wb = device_->allocate(packed.size() * sizeof(uint16_t));
-            wb.write(packed.data(), packed.size() * sizeof(uint16_t));
-            weight_keep_.push_back(wb);
-            if (fused != fused_conv_node_.end())
-                program_->conv2d_add(in_feat, wb, bias, residual, out, attrs);
-            else
-                program_->conv2d(in_feat, wb, bias, out, attrs);
-        }
-    }
-
-    void lower_conv_channel_tiled(Model& m, const Node& nd, const TensorDesc& in, const TensorDesc& od,
-                                  const yolo::Tensor& wt, const yolo::Tensor& bt, const Buffer& bias,
-                                  Conv2dAttrs attrs) {
-        (void)m; (void)bt;
-        if (od.c % 16 != 0)
-            fail("rknpu: channel-tiled convolution requires output channels %16==0");
-        if (in.w <= 0) fail("rknpu: invalid convolution input width");
-        const int max_groups = 1 + 2047 / in.w;
-        if (max_groups < 1) fail("rknpu: convolution width exceeds the CNA channel-tiling range");
-        const int total_groups = in.c / 16;
-        const int nchunks = (total_groups + max_groups - 1) / max_groups;
-        if (nchunks < 2) fail("rknpu: channel tiling requested for a single chunk");
-        const int base_groups = total_groups / nchunks;
-        const int rem_groups = total_groups % nchunks;
-        const int K = (int)nd.conv.kh * (int)nd.conv.kw;
-        const int N = od.c;
-        std::vector<int> chunk_c;
-        std::vector<int> chunk_start;
-        std::vector<Tensor> chunk_in;
-        int c0 = 0;
-        for (int i = 0; i < nchunks; i++) {
-            const int groups = base_groups + (i < rem_groups ? 1 : 0);
-            const int cc = groups * 16;
-            if (cc <= 0 || groups > max_groups) fail("rknpu: invalid channel-tile partition");
-            chunk_c.push_back(cc);
-            chunk_start.push_back(c0);
-            chunk_in.push_back(make_feature(cc, in.h, in.w, "conv channel input"));
-            c0 += cc;
-        }
-        if (c0 != in.c) fail("rknpu: channel-tile partition does not sum to input channels");
-        std::vector<const Tensor*> in_ptrs;
-        in_ptrs.reserve(chunk_in.size());
-        for (const Tensor& t : chunk_in) in_ptrs.push_back(&t);
-        program_->split(feature_of(nd.in[0]), in_ptrs);
-
-        attrs.silu = false;
-        attrs.depthwise = false;
-        std::vector<Tensor> partials;
-        partials.reserve((size_t)nchunks);
-        for (int i = 0; i < nchunks; i++) {
-            const int cc = chunk_c[(size_t)i];
-            const int start = chunk_start[(size_t)i];
-            std::vector<float> slice((size_t)N * cc * K);
-            for (int n = 0; n < N; n++)
-                std::memcpy(&slice[(size_t)n * cc * K],
-                            &wt.host[((size_t)n * in.c + start) * K], (size_t)cc * K * sizeof(float));
-            const std::vector<uint16_t> packed =
-                device_->pack_conv_weight_fp16(slice, (uint32_t)N, (uint32_t)cc, attrs.kernel);
-            Buffer wb = device_->allocate(packed.size() * sizeof(uint16_t));
-            wb.write(packed.data(), packed.size() * sizeof(uint16_t));
-            weight_keep_.push_back(wb);
-            Tensor part = make_feature(N, od.h, od.w, "conv channel partial");
-            if (i == 0)
-                program_->conv2d(chunk_in[(size_t)i], wb, bias, part, attrs);
-            else
-                program_->conv2d(chunk_in[(size_t)i], wb, part, attrs);
-            partials.push_back(part);
-        }
-        Tensor acc = partials[0];
-        for (int i = 1; i < nchunks; i++) {
-            const bool last = (i == nchunks - 1) && !nd.conv.act;
-            Tensor dst = last ? alloc_feature_slot(nd.out[0])
-                              : make_feature(N, od.h, od.w, "conv channel sum");
-            program_->binary(BinaryOp::Add, acc, partials[(size_t)i], dst);
-            acc = dst;
-        }
-        if (nd.conv.act == 1) {
-            Tensor out = alloc_feature_slot(nd.out[0]);
-            program_->silu(acc, out);
+            program_->conv2d(in_feat, *w_host, *b_host, out, attrs);
         }
     }
 
@@ -1422,6 +1336,7 @@ private:
     std::set<int> conv_input_restore_;
     Buffer input_compact_;
     bool input_is_compact_ = false;
+    bool scaled_silu_enabled_ = false;
     std::vector<float> input_host_;
 };
 
