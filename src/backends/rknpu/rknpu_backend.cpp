@@ -192,6 +192,12 @@ public:
         }
         select_quant_nodes(m, handled);
         plan_concat_aliasing(m, handled);
+        // On RK3588 the direct-offset planner runs once before residual fusion
+        // so it can veto fusing a convolution it would otherwise lower directly.
+        // Scaled SiLU is disabled on that SoC, so this ordering is safe; the
+        // final pass recomputes the labels with the fused residual nodes known.
+        if (device_->supports_silu_direct_offset())
+            plan_direct_silu(m, handled);
         plan_residual_fusion(m, handled);
         plan_silu_scale_propagation(m, handled);
         plan_direct_silu(m, handled);
@@ -868,7 +874,9 @@ private:
     // offset, so labels terminate at convolution inputs. Operators that cannot
     // preserve a constant offset keep label 0. Label-1 tensors are compensated
     // when read back through get(), so graph and layer outputs may carry the
-    // offset too. The small constraint components are solved exactly, choosing
+    // offset too. Fused residual Add nodes are treated as normal Adds, and a
+    // fused Conv producer is forced legacy while still compensating its input
+    // offset. The small constraint components are solved exactly, choosing
     // direct producers that remove the most conversion elements.
     void plan_direct_silu(Model& m, const std::vector<char>& handled) {
         if (!device_->supports_silu_direct_offset()) return;
@@ -877,6 +885,7 @@ private:
         if (env && *env && atoi(env) == 0) return;
         direct_silu_conv_.clear();
         offset_input_conv_.clear();
+        offset_tensors_.assign(m.tensors.size(), 0);
         const int nn = (int)m.g.nodes.size();
         const int tt = (int)m.g.descs.size();
 
@@ -1017,8 +1026,7 @@ private:
         std::vector<AddTriple> add_nodes;
         for (int i = 0; i < nn; i++) {
             const Node& nd = m.g.nodes[(size_t)i];
-            if (handled[(size_t)i] || quant_nodes_.count(i) ||
-                fused_conv_node_.count(i) || fused_add_nodes_.count(i)) {
+            if (handled[(size_t)i] || quant_nodes_.count(i)) {
                 force_all(nd);
                 continue;
             }
@@ -1266,10 +1274,12 @@ private:
         }
     }
 
-    // Fuse a residual Add into the converter of its SiLU Conv producer when
-    // the Add is the conv output's only consumer and the residual is already
-    // available at the conv's position. The converter writes the Add output
-    // directly (and can write a concat alias view). YOLO_RKNPU_FUSE_ADD=0
+    // Fuse a residual Add into the submission of its Conv producer when the
+    // Add is the conv output's only consumer and the residual is already
+    // available at the conv's position. The fused job writes the Add output
+    // directly (and can write a concat alias view): on RK3566 the converter
+    // writes it, while on RK3588 the conv/conversion writes a private FP16
+    // buffer and a fused EW Add task writes the output. YOLO_RKNPU_FUSE_ADD=0
     // disables this for A/B.
     void plan_residual_fusion(Model& m, const std::vector<char>& handled) {
         if (!device_->supports_conv2d_add()) return;
@@ -1294,6 +1304,9 @@ private:
                 if (conv_tid < 0 || res_tid < 0) continue;
                 const int ci = producer_[(size_t)conv_tid];
                 if (ci < 0 || handled[(size_t)ci] || quant_nodes_.count(ci)) continue;
+                // Do not turn a convolution that the direct-offset planner
+                // selected into a legacy residual-fused convolution.
+                if (direct_silu_conv_.count(ci)) continue;
                 const Node& cn = m.g.nodes[(size_t)ci];
                 if (cn.op != Op::Conv || cn.out.size() != 1 ||
                     cn.out[0] != conv_tid)
