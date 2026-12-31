@@ -153,6 +153,8 @@ public:
         fused_add_nodes_.clear();
         fused_conv_out_to_add_out_.clear();
         scaled_silu_keep_.clear();
+        direct_silu_conv_.clear();
+        offset_input_conv_.clear();
         conv_input_restore_.clear();
         input_host_.clear();
         input_compact_ = Buffer();
@@ -191,12 +193,15 @@ public:
         plan_concat_aliasing(m, handled);
         plan_residual_fusion(m, handled);
         plan_silu_scale_propagation(m, handled);
+        plan_direct_silu(m, handled);
         if (getenv("YOLO_RKNPU_NODES")) {
             for (const auto& kv : fused_conv_node_)
                 fprintf(stderr, "fused add: conv %d -> add %d (residual %d)\n",
                         kv.first, kv.second.add_node, kv.second.residual_tid);
             fprintf(stderr, "scaled silu keep: %zu producers, %zu restored consumers\n",
                     scaled_silu_keep_.size(), conv_input_restore_.size());
+            fprintf(stderr, "direct silu offset: %zu producers, %zu offset consumers\n",
+                    direct_silu_conv_.size(), offset_input_conv_.size());
         }
 
         // Graph input. The compact C=3 layout is used by the first conv; any other input
@@ -835,6 +840,62 @@ private:
             prebuilt_slot_.emplace(nd.out[0], cat);
             alias_claimed_.insert(nd.out[0]);
             concat_buffers_.push_back(cat);
+        }
+    }
+
+    // Direct-offset SiLU: when a SiLU conv's only consumer is another conv
+    // (and the producer output is not observable), let the producer write
+    // FP16 SiLU(x) + kSiluDirectOutputOffset directly, removing its FP32
+    // intermediate and conversion task. The consumer subtracts
+    // offset * sum(input weights) from its bias to cancel the offset. Only
+    // the RK3588 host-weight path can produce the offset output; other SoCs
+    // keep the two-pass SiLU path.
+    void plan_direct_silu(Model& m, const std::vector<char>& handled) {
+        if (!device_->supports_silu_direct_offset()) return;
+        if (scaled_silu_enabled_) return;
+        const char* env = getenv("YOLO_RKNPU_DIRECT_SILU");
+        if (env && *env && atoi(env) == 0) return;
+        const int nn = (int)m.g.nodes.size();
+        std::vector<char> observable(m.g.descs.size(), 0);
+        for (int tid : m.g.outputs)
+            if (tid >= 0 && (size_t)tid < observable.size()) observable[(size_t)tid] = 1;
+        for (int tid : m.layer_out)
+            if (tid >= 0 && (size_t)tid < observable.size()) observable[(size_t)tid] = 1;
+        for (int ci = 0; ci < nn; ci++) {
+            const Node& cn = m.g.nodes[(size_t)ci];
+            if (cn.op != Op::Conv || handled[(size_t)ci] || quant_nodes_.count(ci) ||
+                fused_conv_node_.count(ci) || fused_add_nodes_.count(ci))
+                continue;
+            if (cn.conv.act != 1 || cn.out.size() != 1) continue;
+            const int tid = cn.out[0];
+            if (tid < 0 || (size_t)tid >= observable.size() || observable[(size_t)tid])
+                continue;
+            if ((size_t)tid >= consumers_.size() || consumers_[(size_t)tid].size() != 1)
+                continue;
+            const int ni = consumers_[(size_t)tid][0];
+            if (ni < 0 || ni >= nn || handled[(size_t)ni] || quant_nodes_.count(ni) ||
+                fused_conv_node_.count(ni) || fused_add_nodes_.count(ni))
+                continue;
+            const Node& n2 = m.g.nodes[(size_t)ni];
+            if (n2.op != Op::Conv) continue;
+            if (n2.in.empty() || n2.in[0] != tid) continue;
+            const TensorDesc in_d = m.D(cn.in[0]);
+            const TensorDesc out_d = m.D(tid);
+            if (out_d.c % 4 != 0) continue;
+            if (cn.conv.groups != 1 && cn.conv.groups != in_d.c) continue;
+            // The compact C=3 first layer uses the low-level conv2d path and
+            // cannot add the backend's internal LUT input shift.
+            if (in_d.c == 3 && cn.in[0] == m.input_tid) continue;
+            const bool depthwise = cn.conv.groups == in_d.c &&
+                                   cn.conv.groups == out_d.c;
+            if (device_->conv2d_requires_channel_tiling(
+                    (uint32_t)in_d.h, (uint32_t)in_d.w, (uint32_t)in_d.c,
+                    (uint32_t)out_d.c, (uint32_t)cn.conv.kh,
+                    (uint32_t)cn.conv.sh, (uint32_t)cn.conv.ph,
+                    (uint32_t)cn.conv.pw, depthwise))
+                continue;
+            direct_silu_conv_.insert(ci);
+            offset_input_conv_.insert(ni);
         }
     }
 
@@ -1529,6 +1590,13 @@ private:
         attrs.pad_left = attrs.pad_right = (uint32_t)a.pw;
         attrs.silu = a.act == 1;
         attrs.depthwise = (a.groups == in.c && a.groups == oc);
+        const bool direct_silu = direct_silu_conv_.count(node_idx) != 0;
+        attrs.silu_direct_offset = direct_silu;
+        if (offset_input_conv_.count(node_idx)) {
+            // The producer wrote y + offset; pad the borders with the same
+            // value so the constant bias correction below is exact everywhere.
+            attrs.input_offset = rknpu::kSiluDirectOutputOffset;
+        }
 
         const bool compact_c3 = in.c == 3 && nd.in[0] == m.input_tid;
         const auto fused = fused_conv_node_.find(node_idx);
@@ -1576,6 +1644,28 @@ private:
             }
             w_host = &scaled_w;
             b_host = &scaled_b;
+        }
+
+        // A direct-offset SiLU producer writes y + kSiluDirectOutputOffset.
+        // Remove that constant by subtracting offset * sum(input weights)
+        // from this conv's per-output bias. The summation covers all input
+        // channels (or each depthwise group), since every input channel
+        // carries the same offset.
+        std::vector<float> offset_b;
+        if (offset_input_conv_.count(node_idx)) {
+            if (oc <= 0 || w_host->size() % (size_t)oc != 0)
+                fail("rknpu: direct SiLU offset consumer weight shape is invalid");
+            const std::size_t per = w_host->size() / (size_t)oc;
+            offset_b.resize((size_t)oc);
+            for (int o = 0; o < oc; o++) {
+                double sum = 0.0;
+                const std::size_t base = (std::size_t)o * per;
+                for (std::size_t z = 0; z < per; z++)
+                    sum += (double)(*w_host)[base + z];
+                offset_b[(size_t)o] = (*b_host)[(size_t)o] -
+                    rknpu::kSiluDirectOutputOffset * (float)sum;
+            }
+            b_host = &offset_b;
         }
 
         if (compact_c3) {
@@ -1735,6 +1825,8 @@ private:
     std::map<int, int> fused_conv_out_to_add_out_;
     std::set<int> scaled_silu_keep_;
     std::set<int> conv_input_restore_;
+    std::set<int> direct_silu_conv_;
+    std::set<int> offset_input_conv_;
     QuantMode quant_ = QuantMode::None;
     std::set<int> quant_nodes_;
     std::map<int, QuantConv> quant_conv_;
