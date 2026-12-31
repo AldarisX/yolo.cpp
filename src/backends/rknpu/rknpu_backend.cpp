@@ -70,6 +70,12 @@ struct ResidualFusion {
     int residual_tid = -1;
 };
 
+struct LaneBatchPlan {
+    std::vector<std::pair<int, int>> lanes;
+    std::vector<int> deferred;
+    int end = 0;
+};
+
 struct AttentionInfo {
     int view_node = -1;
     int split_node = -1;
@@ -163,6 +169,7 @@ public:
         scaled_silu_enabled_ = scaled_silu_requested() && device_->supports_scaled_silu();
         quant_nodes_.clear();
         quant_conv_.clear();
+        lane_batches_.clear();
 
         const int nn = (int)m.g.nodes.size();
         producer_.assign(m.tensors.size(), -1);
@@ -254,6 +261,7 @@ public:
             is_chunk_start[(size_t)e] = 1;
             e += chunk_size;
         }
+        plan_lane_batches(m, handled, is_chunk_start, nn);
         for (int i = 0; i < nn; i++) {
             const bool quant = quant_nodes_.count(i) && !handled[(size_t)i] &&
                                !fused_add_nodes_.count(i);
@@ -268,6 +276,37 @@ public:
             }
             if (is_chunk_start[(size_t)i] || program_ == nullptr)
                 start_program(strfmt("%d:%s", i, m.g.nodes[(size_t)i].name.c_str()));
+            auto bit = lane_batches_.find(i);
+            if (bit != lane_batches_.end()) {
+                const LaneBatchPlan& plan = bit->second;
+                program_->begin_parallel_batch();
+                for (const auto& lane : plan.lanes) {
+                    program_->begin_batch_lane();
+                    for (int k = lane.first; k < lane.second; ++k) {
+                        try {
+                            lower_node(m, k);
+                        } catch (const rknpu::Error& e) {
+                            fail(strfmt("rknpu: node %s (%s): %s",
+                                        m.g.nodes[(size_t)k].name.c_str(),
+                                        op_name(m.g.nodes[(size_t)k].op),
+                                        e.what()));
+                        }
+                    }
+                    program_->end_batch_lane();
+                }
+                program_->end_parallel_batch();
+                for (int k : plan.deferred) {
+                    try {
+                        lower_node(m, k);
+                    } catch (const rknpu::Error& e) {
+                        fail(strfmt("rknpu: node %s (%s): %s",
+                                    m.g.nodes[(size_t)k].name.c_str(),
+                                    op_name(m.g.nodes[(size_t)k].op), e.what()));
+                    }
+                }
+                i = plan.end - 1;
+                continue;
+            }
             if (handled[(size_t)i]) {
                 for (const AttentionInfo& a : attns) {
                     if (a.view_node != i) continue;
@@ -1864,6 +1903,101 @@ private:
         }
     }
 
+    void plan_lane_batches(Model& m, const std::vector<char>& handled,
+                           const std::vector<char>& is_chunk_start, int nn) {
+        auto lane_conv = [&](int idx) {
+            if (idx < 0 || idx >= nn) return false;
+            const Node& nd = m.g.nodes[(size_t)idx];
+            if (nd.op != Op::Conv) return false;
+            if (handled[(size_t)idx]) return false;
+            if (quant_nodes_.count(idx)) return false;
+            if (fused_add_nodes_.count(idx)) return false;
+            if (fused_conv_node_.count(idx)) return false;
+            return true;
+        };
+        auto deferrable = [&](int idx) {
+            if (idx < 0 || idx >= nn) return false;
+            if (handled[(size_t)idx]) return false;
+            if (quant_nodes_.count(idx)) return false;
+            if (fused_add_nodes_.count(idx)) return false;
+            if (fused_conv_node_.count(idx)) return false;
+            return true;
+        };
+        int i = 0;
+        while (i < nn) {
+            if (!lane_conv(i)) {
+                ++i;
+                continue;
+            }
+            const int first_start = i;
+            int first_end = i;
+            while (first_end < nn && lane_conv(first_end)) ++first_end;
+            std::vector<std::pair<int, int>> runs;
+            runs.push_back({first_start, first_end});
+            std::vector<int> gaps;
+            int scan = first_end;
+            while (scan < nn && runs.size() < 4u) {
+                int k = scan;
+                int gap_len = 0;
+                while (k < nn && !lane_conv(k) && deferrable(k) && gap_len < 2) {
+                    ++k;
+                    ++gap_len;
+                }
+                if (gap_len == 0 || k >= nn || !lane_conv(k)) break;
+                bool chunk_break = false;
+                for (int q = scan; q <= k; ++q) {
+                    if (is_chunk_start[(size_t)q]) chunk_break = true;
+                }
+                if (chunk_break) break;
+                const int next_start = k;
+                int next_end = k;
+                while (next_end < nn && lane_conv(next_end)) ++next_end;
+                for (int q = scan; q < next_start; ++q) gaps.push_back(q);
+                runs.push_back({next_start, next_end});
+                scan = next_end;
+            }
+            if (runs.size() >= 2u) {
+                const int cluster_start = runs.front().first;
+                const int cluster_end = runs.back().second;
+                bool ok = true;
+                for (std::size_t r = 0; r < runs.size() && ok; ++r) {
+                    for (int idx = runs[r].first; idx < runs[r].second; ++idx) {
+                        const Node& nd = m.g.nodes[(size_t)idx];
+                        for (int tid : nd.in) {
+                            if (tid < 0) continue;
+                            const int producer = producer_[(size_t)tid];
+                            if (producer < 0) continue;
+                            if (producer < cluster_start) continue;
+                            if (producer >= runs[r].first &&
+                                producer < runs[r].second) continue;
+                            ok = false;
+                            break;
+                        }
+                        if (!ok) break;
+                    }
+                }
+                if (ok) {
+                    for (int q = cluster_start + 1; q < cluster_end; ++q) {
+                        if (is_chunk_start[(size_t)q]) ok = false;
+                    }
+                }
+                if (ok) {
+                    LaneBatchPlan plan;
+                    plan.lanes = runs;
+                    plan.deferred = gaps;
+                    plan.end = cluster_end;
+                    lane_batches_[cluster_start] = std::move(plan);
+                    i = cluster_end;
+                    continue;
+                }
+            }
+            // A rejected cluster may still have a valid sub-cluster starting
+            // at a later convolution in the same run (for example a detect
+            // scale whose inputs all come from earlier nodes).
+            i = first_start + 1;
+        }
+    }
+
     void lower_node(Model& m, int idx) {
         const Node& nd = m.g.nodes[(size_t)idx];
         switch (nd.op) {
@@ -2204,6 +2338,7 @@ private:
     std::vector<Buffer> bias_keep_;
     std::map<int, std::vector<float>> conv_output_scale_;
     std::map<int, Tensor> prebuilt_slot_;
+    std::map<int, LaneBatchPlan> lane_batches_;
     std::set<int> alias_claimed_;
     std::vector<Tensor> concat_buffers_;
     std::map<int, ResidualFusion> fused_conv_node_;
