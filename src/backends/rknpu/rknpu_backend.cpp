@@ -1293,8 +1293,16 @@ private:
         // match; on some SoCs only the fully aligned shapes qualify.
         const bool qk_conv = attn_conv &&
             device_->matmul_b_as_conv_weight_supported((uint32_t)kd, (uint32_t)T);
+        const int k_pad = (T + 31) & ~31;
+        const bool pad_v_k =
+            k_pad != T && T % 16 == 0 && hd % 8 == 0 && k_pad <= 8192;
+        const int pv_k = pad_v_k ? k_pad : T;
+        // PV reads probs_t as the conv input feature.  Its aligned Feature
+        // storage reserves 32-channel zero padding, so with a padded channel
+        // view the conv K matches the packed V and the fast 1x1 conv path can
+        // replace the small MatMul for T values that are not 32-aligned.
         const bool pv_conv = attn_conv &&
-            device_->matmul_b_as_conv_weight_supported((uint32_t)T, (uint32_t)hd);
+            device_->matmul_b_as_conv_weight_supported((uint32_t)pv_k, (uint32_t)hd);
 
         // All heads and the final concat stay in the current program chunk.
         // A head used to be split into its own job because the old layout
@@ -1358,18 +1366,15 @@ private:
             // view with k_pad channels lets feature_to_normal produce the
             // padded [hd][k_pad] normal directly.  The B pack then has only
             // full 16x32 blocks and no per-row 16-element K-tail copies.
-            const int k_pad = (T + 31) & ~31;
-            const bool pad_v_k =
-                k_pad != T && T % 16 == 0 && hd % 8 == 0 && k_pad <= 8192;
             Tensor v_t_pad = pad_v_k
                 ? device_->create_feature_view(
                       v_t.buffer(), Shape({k_pad, hd, 1}))
                 : v_t;
             Tensor v_norm = device_->create_tensor(TensorInfo{
-                Shape({hd, pad_v_k ? k_pad : T}), DType::Float16});
+                Shape({hd, pv_k}), DType::Float16});
             program_->feature_to_normal(v_t_pad, v_norm);
             Buffer vB = device_->allocate(device_->matmul_b_storage_bytes(
-                (uint32_t)hd, (uint32_t)(pad_v_k ? k_pad : T)));
+                (uint32_t)hd, (uint32_t)pv_k));
             // vB is freshly allocated (device memory is zeroed) and the pack
             // only reads the valid region, so the padding stays zero.
             program_->pack_matmul_b_transposed(v_norm, vB, true);
@@ -1378,7 +1383,10 @@ private:
                 flat.buffer(), Shape({hd, H, W}), (uint32_t)(h * hd));
             Tensor out;
             if (pv_conv) {
-                Tensor probs_t_grid = device_->reshape_feature(probs_t, Shape({T, H, W}));
+                Tensor probs_t_grid = pad_v_k
+                    ? device_->create_feature_view(
+                          probs_t.buffer(), Shape({k_pad, H, W}))
+                    : device_->reshape_feature(probs_t, Shape({T, H, W}));
                 program_->conv2d(probs_t_grid, vB, out_grid, mm_conv);
                 out = device_->reshape_feature(out_grid, Shape({hd, T, 1}));
             } else {
