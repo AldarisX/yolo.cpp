@@ -155,6 +155,7 @@ public:
         scaled_silu_keep_.clear();
         direct_silu_conv_.clear();
         offset_input_conv_.clear();
+        offset_tensors_.assign(m.tensors.size(), 0);
         conv_input_restore_.clear();
         input_host_.clear();
         input_compact_ = Buffer();
@@ -361,6 +362,17 @@ public:
         if (!dst) fail("rknpu: null destination buffer");
         const int64_t expected = model_->D(tid).elems();
         const Slot& s = slots_[(size_t)tid];
+        const bool offset =
+            tid >= 0 && (size_t)tid < offset_tensors_.size() &&
+            offset_tensors_[(size_t)tid];
+        // Direct-offset tensors are stored as value + kSiluDirectOutputOffset;
+        // undo the constant for every external read (graph outputs, layer
+        // outputs, --dump-node and --dump-layers).
+        auto undo_offset = [&]() {
+            if (offset)
+                for (int64_t i = 0; i < expected; i++)
+                    dst[i] -= rknpu::kSiluDirectOutputOffset;
+        };
         switch (s.kind) {
             case Slot::Kind::Feature: {
                 const std::vector<float> v = device_->read_feature(s.feature);
@@ -368,6 +380,7 @@ public:
                 std::memcpy(dst, v.data(), v.size() * sizeof(float));
                 if (s.read_scale != 1.f)
                     for (int64_t i = 0; i < expected; i++) dst[i] *= s.read_scale;
+                undo_offset();
                 return;
             }
             case Slot::Kind::Pieces: {
@@ -390,11 +403,13 @@ public:
                 if (off != expected) fail("rknpu: pieces readback size mismatch");
                 if (s.read_scale != 1.f)
                     for (int64_t i = 0; i < expected; i++) dst[i] *= s.read_scale;
+                undo_offset();
                 return;
             }
             case Slot::Kind::InputCompact: {
                 if ((int64_t)input_host_.size() != expected) fail("rknpu: input readback unavailable");
                 std::memcpy(dst, input_host_.data(), input_host_.size() * sizeof(float));
+                undo_offset();
                 return;
             }
             case Slot::Kind::None:
@@ -850,10 +865,11 @@ private:
     // one offset input (two offset inputs would double the constant and are
     // rejected). A convolution can always consume an offset input by
     // subtracting offset*sum(input weights) from its bias and padding with the
-    // offset, so labels terminate at convolution inputs. Layer outputs and
-    // operators that cannot preserve a constant offset keep label 0. The small
-    // constraint components are solved exactly, choosing direct producers that
-    // remove the most conversion elements.
+    // offset, so labels terminate at convolution inputs. Operators that cannot
+    // preserve a constant offset keep label 0. Label-1 tensors are compensated
+    // when read back through get(), so graph and layer outputs may carry the
+    // offset too. The small constraint components are solved exactly, choosing
+    // direct producers that remove the most conversion elements.
     void plan_direct_silu(Model& m, const std::vector<char>& handled) {
         if (!device_->supports_silu_direct_offset()) return;
         if (scaled_silu_enabled_) return;
@@ -864,14 +880,21 @@ private:
         const int nn = (int)m.g.nodes.size();
         const int tt = (int)m.g.descs.size();
 
-        std::vector<char> observable((size_t)tt, 0);
+        // The stem layers (top-level outputs 0 and 1) can have pre-activations
+        // far above the direct LUT's ~64 output ceiling (up to ~198 on the
+        // current YOLO models), so keep those and all graph outputs in the
+        // normal two-pass form. Later layer outputs may carry the offset because
+        // get() compensates it on readback.
+        std::vector<char> forced0((size_t)tt, 0);
         for (int tid : m.g.outputs)
-            if (tid >= 0 && tid < tt) observable[(size_t)tid] = 1;
-        for (int tid : m.layer_out)
-            if (tid >= 0 && tid < tt) observable[(size_t)tid] = 1;
+            if (tid >= 0 && tid < tt) forced0[(size_t)tid] = 1;
+        for (int li = 0; li < (int)m.layer_out.size() && li < 2; li++) {
+            const int tid = m.layer_out[(size_t)li];
+            if (tid >= 0 && tid < tt) forced0[(size_t)tid] = 1;
+        }
 
         // Direct producers: SiLU convolutions that the host-weight API can
-        // lower without input-channel tiling and whose output is not exposed.
+        // lower without input-channel tiling.
         std::vector<char> direct_ok((size_t)nn, 0);
         std::vector<int> direct_tid((size_t)nn, -1);
         for (int i = 0; i < nn; i++) {
@@ -882,7 +905,7 @@ private:
             if (nd.op != Op::Conv || nd.conv.act != 1 || nd.out.size() != 1)
                 continue;
             const int tid = nd.out[0];
-            if (tid < 0 || tid >= tt || observable[(size_t)tid]) continue;
+            if (tid < 0 || tid >= tt) continue;
             if (nd.in.size() < 3 || !nd.conv.bias) continue;
             const TensorDesc in_d = m.D(nd.in[0]);
             const TensorDesc out_d = m.D(tid);
@@ -982,10 +1005,10 @@ private:
                 if (t >= 0 && t < tt) dsu.force(t);
         };
 
-        // Graph inputs, constants and observable tensors have no offset. We
-        // also require every non-feature Conv input to stay 0.
+        // Graph inputs and constants have no offset. We also require every
+        // non-feature Conv input to stay 0.
         for (int t = 0; t < tt; t++)
-            if (producer_[(size_t)t] < 0 || observable[(size_t)t]) dsu.force(t);
+            if (producer_[(size_t)t] < 0 || forced0[(size_t)t]) dsu.force(t);
         if (m.input_tid >= 0 && m.input_tid < tt) dsu.force(m.input_tid);
 
         struct AddTriple {
@@ -1226,6 +1249,9 @@ private:
             else if (weight[(size_t)r] > 0.0)
                 label[(size_t)t] = 1;
         }
+
+        for (int t = 0; t < tt; t++)
+            if (label[(size_t)t]) offset_tensors_[(size_t)t] = 1;
 
         for (int i = 0; i < nn; i++) {
             const Node& nd = m.g.nodes[(size_t)i];
@@ -2169,6 +2195,9 @@ private:
     std::set<int> conv_input_restore_;
     std::set<int> direct_silu_conv_;
     std::set<int> offset_input_conv_;
+    // Tensors whose stored NPU value carries kSiluDirectOutputOffset; get()
+    // subtracts it so callers always see the logical output value.
+    std::vector<char> offset_tensors_;
     QuantMode quant_ = QuantMode::None;
     std::set<int> quant_nodes_;
     std::map<int, QuantConv> quant_conv_;
