@@ -1743,11 +1743,10 @@ private:
 
         // v reshaped to [C=nh*hd, H, W] feeds the position-encoding branch.
         Tensor v_flat = make_feature(out_desc.c, out_desc.h, out_desc.w, "attention vflat");
+        std::vector<const Tensor*> vh_ptrs;
+        vh_ptrs.reserve((size_t)nh);
+        for (int h = 0; h < nh; h++) vh_ptrs.push_back(&vh[(size_t)h]);
         {
-            std::vector<const Tensor*> vh_ptrs;
-            vh_ptrs.reserve((size_t)nh);
-            for (int h = 0; h < nh; h++) vh_ptrs.push_back(&vh[(size_t)h]);
-            program_->concat(vh_ptrs, v_flat);
             Slot& s = slots_[(size_t)m.g.nodes[(size_t)a.vflat_node].out[0]];
             s.kind = Slot::Kind::Feature;
             s.feature = v_flat;
@@ -1807,6 +1806,12 @@ private:
             ah.v_resh = device_->reshape_feature(vh[(size_t)h], Shape({hd, T, 1}));
         }
         program_->begin_parallel_batch();
+        // The flat v copy is independent of the attention arithmetic and is
+        // only consumed later by the position-encoding branch, so it rides
+        // the first batch as one more lane instead of a separate slice.
+        program_->begin_batch_lane();
+        program_->concat(vh_ptrs, v_flat);
+        program_->end_batch_lane();
         for (int h = 0; h < nh; h++) {
             AttnHead& ah = heads[(std::size_t)h];
             // q branch lane
@@ -2363,7 +2368,44 @@ private:
 
     void lower_split(Model& m, const Node& nd) {
         if (nd.axis != 1) fail("Split on an axis other than channels is only supported inside attention");
-        const Tensor in = feature_of(nd.in[0]);
+        const int in_tid = nd.in[0];
+        const TensorDesc in_d = m.D(in_tid);
+        Slot& in_slot = slots_[(size_t)in_tid];
+        // Channel splits with aligned offsets can be zero-copy views of the
+        // producer buffer (C2PSA.chunk), removing a copy slice and its
+        // bandwidth; the producer keeps the storage alive in its slot.
+        bool views_ok = nd.in.size() == 1 &&
+                        in_slot.kind == Slot::Kind::Feature &&
+                        in_slot.read_scale == 1.f && !nd.out.empty();
+        int offset = 0;
+        if (views_ok) {
+            for (int tid : nd.out) {
+                const TensorDesc d = m.D(tid);
+                if (d.n != 1 || d.h != in_d.h || d.w != in_d.w || d.c <= 0 ||
+                    d.c % 16 != 0 || (offset % 16) != 0) {
+                    views_ok = false;
+                    break;
+                }
+                offset += d.c;
+            }
+            if (offset != in_d.c) views_ok = false;
+        }
+        if (views_ok) {
+            offset = 0;
+            for (int tid : nd.out) {
+                const TensorDesc d = m.D(tid);
+                Slot& s = slots_[(size_t)tid];
+                s.kind = Slot::Kind::Feature;
+                s.feature = device_->create_feature_channel_view(
+                    in_slot.feature.buffer(), Shape({d.c, d.h, d.w}),
+                    (uint32_t)offset);
+                s.pieces.clear();
+                s.read_scale = 1.f;
+                offset += d.c;
+            }
+            return;
+        }
+        const Tensor in = feature_of(in_tid);
         for (int tid : nd.out) {
             if (m.D(tid).c % 16 != 0)
                 fail(strfmt("Split output channels %d are not a multiple of 16", m.D(tid).c));
