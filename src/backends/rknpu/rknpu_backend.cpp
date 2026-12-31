@@ -1746,11 +1746,14 @@ private:
             device_->matmul_b_as_conv_weight_supported((uint32_t)pv_k, (uint32_t)hd);
 
         // All heads and the final concat stay in the current program chunk.
-        // A head used to be split into its own job because the old layout
-        // transforms emitted thousands of tiny tasks; the current transforms
-        // are an order of magnitude smaller, so one submit per attention block
-        // avoids several fixed submit costs.
+        // Heads are independent lanes of one parallel batch: corresponding
+        // slices across heads (qT transform, QK, softmax, ...) share one
+        // submission slice, so every stage pays the driver barrier once
+        // instead of once per head. Within a slice each core still runs its
+        // own task chains in the original order.
+        program_->begin_parallel_batch();
         for (int h = 0; h < nh; h++) {
+            program_->begin_batch_lane();
             const Tensor q_resh = device_->reshape_feature(qh[(size_t)h], Shape({kd, T, 1}));
             const Tensor k_resh = device_->reshape_feature(kh[(size_t)h], Shape({kd, T, 1}));
             const Tensor v_resh = device_->reshape_feature(vh[(size_t)h], Shape({hd, T, 1}));
@@ -1840,7 +1843,9 @@ private:
             probs_pieces.push_back({probs, false});
             attnT_pieces.push_back({probs_t, false});
             vattn_pieces.push_back({out, false});
+            program_->end_batch_lane();
         }
+        program_->end_parallel_batch();
 
         set_pieces(m.g.nodes[(size_t)a.qT_node].out[0], std::move(qT_pieces));
         const int qk_out = m.g.nodes[(size_t)a.qk_node].out[0];
