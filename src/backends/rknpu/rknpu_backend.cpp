@@ -1785,63 +1785,77 @@ private:
             device_->matmul_b_as_conv_weight_supported((uint32_t)pv_k, (uint32_t)hd);
 
         // All heads and the final concat stay in the current program chunk.
-        // Heads are independent lanes of one parallel batch: corresponding
-        // slices across heads (qT transform, QK, softmax, ...) share one
-        // submission slice, so every stage pays the driver barrier once
-        // instead of once per head. Within a slice each core still runs its
-        // own task chains in the original order.
+        // Each head's q branch (qT, QK, softmax, probsT) and v branch (vT,
+        // vF2N, vPack) are independent until the final PV convolution, so
+        // they are emitted as separate lanes of one parallel batch: the q
+        // lane and v lane of every head merge slice by slice, paying the
+        // driver barrier once per stage instead of once per head. A second
+        // batch then merges the PV convolutions of all heads. Within a slice
+        // each core still runs its own task chains in the original order.
+        struct AttnHead {
+            Tensor q_resh, k_resh, v_resh;
+            Tensor qT, scores, probs, probs_t;
+            Buffer qB;
+            Tensor v_t, v_t_pad, v_norm;
+            Buffer vB;
+        };
+        std::vector<AttnHead> heads((std::size_t)nh);
+        for (int h = 0; h < nh; h++) {
+            AttnHead& ah = heads[(std::size_t)h];
+            ah.q_resh = device_->reshape_feature(qh[(size_t)h], Shape({kd, T, 1}));
+            ah.k_resh = device_->reshape_feature(kh[(size_t)h], Shape({kd, T, 1}));
+            ah.v_resh = device_->reshape_feature(vh[(size_t)h], Shape({hd, T, 1}));
+        }
         program_->begin_parallel_batch();
         for (int h = 0; h < nh; h++) {
+            AttnHead& ah = heads[(std::size_t)h];
+            // q branch lane
             program_->begin_batch_lane();
-            const Tensor q_resh = device_->reshape_feature(qh[(size_t)h], Shape({kd, T, 1}));
-            const Tensor k_resh = device_->reshape_feature(kh[(size_t)h], Shape({kd, T, 1}));
-            const Tensor v_resh = device_->reshape_feature(vh[(size_t)h], Shape({hd, T, 1}));
-
             // Q^T (normal [T,kd]) is both the QK B operand and the observable
             // qT tensor.  When kd == 32 the native MatMul B layout is exactly
             // the [align32(T)][32] row-major layout: feature_to_normal already
             // writes the valid rows in that layout.  Allocate the zeroed B
             // buffer and expose a [T][32] view over it so feature_to_normal
             // fills qT in place, avoiding a separate pack pass and barrier.
-            Tensor qT;
-            Buffer qB;
             if (kd == 32 && T % 8 == 0) {
-                qB = device_->allocate(device_->matmul_b_storage_bytes(
+                ah.qB = device_->allocate(device_->matmul_b_storage_bytes(
                     (uint32_t)T, (uint32_t)kd));
-                qT = device_->create_tensor(
-                    qB, TensorInfo{Shape({T, kd}), DType::Float16});
-                program_->feature_to_normal(q_resh, qT);
+                ah.qT = device_->create_tensor(
+                    ah.qB, TensorInfo{Shape({T, kd}), DType::Float16});
+                program_->feature_to_normal(ah.q_resh, ah.qT);
             } else {
-                qT = device_->create_tensor(
+                ah.qT = device_->create_tensor(
                     TensorInfo{Shape({T, kd}), DType::Float16});
-                program_->feature_to_normal(q_resh, qT);
-                qB = device_->allocate(device_->matmul_b_storage_bytes(
+                program_->feature_to_normal(ah.q_resh, ah.qT);
+                ah.qB = device_->allocate(device_->matmul_b_storage_bytes(
                     (uint32_t)T, (uint32_t)kd));
                 // qB is freshly allocated (device memory is zeroed) and the
                 // pack only reads the valid region, so padding stays zero.
-                program_->pack_matmul_b_transposed(qT, qB, true);
+                program_->pack_matmul_b_transposed(ah.qT, ah.qB, true);
             }
 
-            Tensor scores;
             if (qk_conv) {
                 Tensor scores_grid = make_feature(T, H, W, "attention scores");
-                program_->conv2d(kh[(size_t)h], qB, scores_grid, mm_conv);
-                scores = device_->reshape_feature(scores_grid, Shape({T, T, 1}));
+                program_->conv2d(kh[(size_t)h], ah.qB, scores_grid, mm_conv);
+                ah.scores = device_->reshape_feature(scores_grid, Shape({T, T, 1}));
             } else {
-                scores = make_feature(T, T, 1, "attention scores");
-                program_->matmul_native_a(k_resh, qB, scores);
+                ah.scores = make_feature(T, T, 1, "attention scores");
+                program_->matmul_native_a(ah.k_resh, ah.qB, ah.scores);
             }
             // The attention score scale is folded into softmax's Exp
             // pre-scale. When the qkv conv's Q channels were pre-scaled by
             // scale/2, softmax(scale=2) is equivalent and the library skips
             // the full-tensor multiply.
-            Tensor probs = make_feature(T, T, 1, "attention probs");
-            program_->softmax(scores, probs, a.q_scaled ? 2.0f : a.scale);
-            Tensor probs_t = make_feature(T, T, 1, "attention probs transpose");
-            program_->transpose_feature(probs, probs_t);
+            ah.probs = make_feature(T, T, 1, "attention probs");
+            program_->softmax(ah.scores, ah.probs, a.q_scaled ? 2.0f : a.scale);
+            ah.probs_t = make_feature(T, T, 1, "attention probs transpose");
+            program_->transpose_feature(ah.probs, ah.probs_t);
+            program_->end_batch_lane();
 
-            Tensor v_t = make_feature(T, hd, 1, "attention v transpose");
-            program_->transpose_feature(v_resh, v_t);
+            // v branch lane
+            program_->begin_batch_lane();
+            ah.v_t = make_feature(T, hd, 1, "attention v transpose");
+            program_->transpose_feature(ah.v_resh, ah.v_t);
             // Pad the K dimension to the 32-element K group size used by the
             // native B layout.  The feature tensor's physical storage already
             // reserves 32-channel padding (zero from allocation, and the
@@ -1849,38 +1863,46 @@ private:
             // view with k_pad channels lets feature_to_normal produce the
             // padded [hd][k_pad] normal directly.  The B pack then has only
             // full 16x32 blocks and no per-row 16-element K-tail copies.
-            Tensor v_t_pad = pad_v_k
+            ah.v_t_pad = pad_v_k
                 ? device_->create_feature_view(
-                      v_t.buffer(), Shape({k_pad, hd, 1}))
-                : v_t;
-            Tensor v_norm = device_->create_tensor(TensorInfo{
+                      ah.v_t.buffer(), Shape({k_pad, hd, 1}))
+                : ah.v_t;
+            ah.v_norm = device_->create_tensor(TensorInfo{
                 Shape({hd, pv_k}), DType::Float16});
-            program_->feature_to_normal(v_t_pad, v_norm);
-            Buffer vB = device_->allocate(device_->matmul_b_storage_bytes(
+            program_->feature_to_normal(ah.v_t_pad, ah.v_norm);
+            ah.vB = device_->allocate(device_->matmul_b_storage_bytes(
                 (uint32_t)hd, (uint32_t)pv_k));
             // vB is freshly allocated (device memory is zeroed) and the pack
             // only reads the valid region, so the padding stays zero.
-            program_->pack_matmul_b_transposed(v_norm, vB, true);
-
+            program_->pack_matmul_b_transposed(ah.v_norm, ah.vB, true);
+            program_->end_batch_lane();
+        }
+        program_->end_parallel_batch();
+        for (int h = 0; h < nh; h++) {
+            const AttnHead& ah = heads[(std::size_t)h];
+            qT_pieces.push_back({ah.qT, true});
+            qk_pieces.push_back({ah.scores, false});
+            probs_pieces.push_back({ah.probs, false});
+            attnT_pieces.push_back({ah.probs_t, false});
+        }
+        program_->begin_parallel_batch();
+        for (int h = 0; h < nh; h++) {
+            AttnHead& ah = heads[(std::size_t)h];
+            program_->begin_batch_lane();
             const Tensor out_grid = device_->create_feature_channel_view(
                 flat.buffer(), Shape({hd, H, W}), (uint32_t)(h * hd));
             Tensor out;
             if (pv_conv) {
                 Tensor probs_t_grid = pad_v_k
                     ? device_->create_feature_view(
-                          probs_t.buffer(), Shape({k_pad, H, W}))
-                    : device_->reshape_feature(probs_t, Shape({T, H, W}));
-                program_->conv2d(probs_t_grid, vB, out_grid, mm_conv);
+                          ah.probs_t.buffer(), Shape({k_pad, H, W}))
+                    : device_->reshape_feature(ah.probs_t, Shape({T, H, W}));
+                program_->conv2d(probs_t_grid, ah.vB, out_grid, mm_conv);
                 out = device_->reshape_feature(out_grid, Shape({hd, T, 1}));
             } else {
                 out = device_->reshape_feature(out_grid, Shape({hd, T, 1}));
-                program_->matmul_native_a(probs_t, vB, out);
+                program_->matmul_native_a(ah.probs_t, ah.vB, out);
             }
-
-            qT_pieces.push_back({qT, true});
-            qk_pieces.push_back({scores, false});
-            probs_pieces.push_back({probs, false});
-            attnT_pieces.push_back({probs_t, false});
             vattn_pieces.push_back({out, false});
             program_->end_batch_lane();
         }
@@ -1956,20 +1978,69 @@ private:
                 runs.push_back({next_start, next_end});
                 scan = next_end;
             }
+            // A conv run can contain independent branches emitted back to
+            // back (for example the cv2 and cv3 branches of one detect
+            // scale). Split such a run into contiguous sub-chains, each of
+            // which is an independent lane, so the branches run in parallel
+            // instead of one after another. Keep the whole run when the split
+            // would create a dependency between sub-chains.
+            std::vector<std::pair<int, int>> lanes;
+            for (const auto& run : runs) {
+                std::vector<std::pair<int, int>> segs;
+                int seg_start = run.first;
+                while (seg_start < run.second) {
+                    int seg_end = seg_start + 1;
+                    while (seg_end < run.second) {
+                        const Node& nd = m.g.nodes[(size_t)seg_end];
+                        bool depends = false;
+                        for (int tid : nd.in) {
+                            if (tid < 0) continue;
+                            const int p = producer_[(size_t)tid];
+                            if (p >= seg_start && p < seg_end) {
+                                depends = true;
+                                break;
+                            }
+                        }
+                        if (!depends) break;
+                        ++seg_end;
+                    }
+                    segs.push_back({seg_start, seg_end});
+                    seg_start = seg_end;
+                }
+                bool indep = segs.size() > 1u;
+                for (const auto& seg : segs) {
+                    for (int idx = seg.first; idx < seg.second && indep; ++idx) {
+                        for (int tid : m.g.nodes[(size_t)idx].in) {
+                            if (tid < 0) continue;
+                            const int p = producer_[(size_t)tid];
+                            if (p < run.first) continue;
+                            if (p >= seg.first && p < seg.second) continue;
+                            indep = false;
+                            break;
+                        }
+                    }
+                    if (!indep) break;
+                }
+                if (indep) {
+                    for (const auto& seg : segs) lanes.push_back(seg);
+                } else {
+                    lanes.push_back(run);
+                }
+            }
             if (runs.size() >= 2u) {
-                const int cluster_start = runs.front().first;
-                const int cluster_end = runs.back().second;
+                const int cluster_start = lanes.front().first;
+                const int cluster_end = lanes.back().second;
                 bool ok = true;
-                for (std::size_t r = 0; r < runs.size() && ok; ++r) {
-                    for (int idx = runs[r].first; idx < runs[r].second; ++idx) {
+                for (std::size_t r = 0; r < lanes.size() && ok; ++r) {
+                    for (int idx = lanes[r].first; idx < lanes[r].second; ++idx) {
                         const Node& nd = m.g.nodes[(size_t)idx];
                         for (int tid : nd.in) {
                             if (tid < 0) continue;
                             const int producer = producer_[(size_t)tid];
                             if (producer < 0) continue;
                             if (producer < cluster_start) continue;
-                            if (producer >= runs[r].first &&
-                                producer < runs[r].second) continue;
+                            if (producer >= lanes[r].first &&
+                                producer < lanes[r].second) continue;
                             ok = false;
                             break;
                         }
@@ -1983,7 +2054,7 @@ private:
                 }
                 if (ok) {
                     LaneBatchPlan plan;
-                    plan.lanes = runs;
+                    plan.lanes = lanes;
                     plan.deferred = gaps;
                     plan.end = cluster_end;
                     lane_batches_[cluster_start] = std::move(plan);
