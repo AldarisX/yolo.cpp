@@ -843,59 +843,400 @@ private:
         }
     }
 
-    // Direct-offset SiLU: when a SiLU conv's only consumer is another conv
-    // (and the producer output is not observable), let the producer write
-    // FP16 SiLU(x) + kSiluDirectOutputOffset directly, removing its FP32
-    // intermediate and conversion task. The consumer subtracts
-    // offset * sum(input weights) from its bias to cancel the offset. Only
-    // the RK3588 host-weight path can produce the offset output; other SoCs
-    // keep the two-pass SiLU path.
+    // Generalized direct-offset propagation. Label 1 means every element of a
+    // tensor carries the same +kSiluDirectOutputOffset constant. Besides a
+    // direct SiLU convolution output, the constant survives Split, uniform
+    // Concat, MaxPool/Upsample over positive values, and an Add with exactly
+    // one offset input (two offset inputs would double the constant and are
+    // rejected). A convolution can always consume an offset input by
+    // subtracting offset*sum(input weights) from its bias and padding with the
+    // offset, so labels terminate at convolution inputs. Layer outputs and
+    // operators that cannot preserve a constant offset keep label 0. The small
+    // constraint components are solved exactly, choosing direct producers that
+    // remove the most conversion elements.
     void plan_direct_silu(Model& m, const std::vector<char>& handled) {
         if (!device_->supports_silu_direct_offset()) return;
         if (scaled_silu_enabled_) return;
         const char* env = getenv("YOLO_RKNPU_DIRECT_SILU");
         if (env && *env && atoi(env) == 0) return;
+        direct_silu_conv_.clear();
+        offset_input_conv_.clear();
         const int nn = (int)m.g.nodes.size();
-        std::vector<char> observable(m.g.descs.size(), 0);
+        const int tt = (int)m.g.descs.size();
+
+        std::vector<char> observable((size_t)tt, 0);
         for (int tid : m.g.outputs)
-            if (tid >= 0 && (size_t)tid < observable.size()) observable[(size_t)tid] = 1;
+            if (tid >= 0 && tid < tt) observable[(size_t)tid] = 1;
         for (int tid : m.layer_out)
-            if (tid >= 0 && (size_t)tid < observable.size()) observable[(size_t)tid] = 1;
-        for (int ci = 0; ci < nn; ci++) {
-            const Node& cn = m.g.nodes[(size_t)ci];
-            if (cn.op != Op::Conv || handled[(size_t)ci] || quant_nodes_.count(ci) ||
-                fused_conv_node_.count(ci) || fused_add_nodes_.count(ci))
+            if (tid >= 0 && tid < tt) observable[(size_t)tid] = 1;
+
+        // Direct producers: SiLU convolutions that the host-weight API can
+        // lower without input-channel tiling and whose output is not exposed.
+        std::vector<char> direct_ok((size_t)nn, 0);
+        std::vector<int> direct_tid((size_t)nn, -1);
+        for (int i = 0; i < nn; i++) {
+            if (handled[(size_t)i] || quant_nodes_.count(i) ||
+                fused_conv_node_.count(i) || fused_add_nodes_.count(i))
                 continue;
-            if (cn.conv.act != 1 || cn.out.size() != 1) continue;
-            const int tid = cn.out[0];
-            if (tid < 0 || (size_t)tid >= observable.size() || observable[(size_t)tid])
+            const Node& nd = m.g.nodes[(size_t)i];
+            if (nd.op != Op::Conv || nd.conv.act != 1 || nd.out.size() != 1)
                 continue;
-            if ((size_t)tid >= consumers_.size() || consumers_[(size_t)tid].size() != 1)
-                continue;
-            const int ni = consumers_[(size_t)tid][0];
-            if (ni < 0 || ni >= nn || handled[(size_t)ni] || quant_nodes_.count(ni) ||
-                fused_conv_node_.count(ni) || fused_add_nodes_.count(ni))
-                continue;
-            const Node& n2 = m.g.nodes[(size_t)ni];
-            if (n2.op != Op::Conv) continue;
-            if (n2.in.empty() || n2.in[0] != tid) continue;
-            const TensorDesc in_d = m.D(cn.in[0]);
+            const int tid = nd.out[0];
+            if (tid < 0 || tid >= tt || observable[(size_t)tid]) continue;
+            if (nd.in.size() < 3 || !nd.conv.bias) continue;
+            const TensorDesc in_d = m.D(nd.in[0]);
             const TensorDesc out_d = m.D(tid);
             if (out_d.c % 4 != 0) continue;
-            if (cn.conv.groups != 1 && cn.conv.groups != in_d.c) continue;
-            // The compact C=3 first layer uses the low-level conv2d path and
-            // cannot add the backend's internal LUT input shift.
-            if (in_d.c == 3 && cn.in[0] == m.input_tid) continue;
-            const bool depthwise = cn.conv.groups == in_d.c &&
-                                   cn.conv.groups == out_d.c;
+            if (nd.conv.groups != 1 && nd.conv.groups != in_d.c) continue;
+            if (in_d.c == 3 && nd.in[0] == m.input_tid) continue;
+            const bool depthwise = nd.conv.groups == in_d.c &&
+                                   nd.conv.groups == out_d.c;
             if (device_->conv2d_requires_channel_tiling(
                     (uint32_t)in_d.h, (uint32_t)in_d.w, (uint32_t)in_d.c,
-                    (uint32_t)out_d.c, (uint32_t)cn.conv.kh,
-                    (uint32_t)cn.conv.sh, (uint32_t)cn.conv.ph,
-                    (uint32_t)cn.conv.pw, depthwise))
+                    (uint32_t)out_d.c, (uint32_t)nd.conv.kh,
+                    (uint32_t)nd.conv.sh, (uint32_t)nd.conv.ph,
+                    (uint32_t)nd.conv.pw, depthwise))
                 continue;
-            direct_silu_conv_.insert(ci);
-            offset_input_conv_.insert(ni);
+            direct_ok[(size_t)i] = 1;
+            direct_tid[(size_t)i] = tid;
+        }
+
+        // If a label-1 tensor is guaranteed positive, zero-padded MaxPool and
+        // Upsample preserve its constant offset. Direct SiLU outputs are >=
+        // offset - 0.2785 > 0; Split/Concat/Upsample/MaxPool of positive
+        // tensors stay positive. Add can mix in negative residuals, so its
+        // output is not assumed positive.
+        std::vector<char> positive((size_t)tt, 0);
+        for (int i = 0; i < nn; i++) {
+            if (handled[(size_t)i] || quant_nodes_.count(i) ||
+                fused_conv_node_.count(i) || fused_add_nodes_.count(i))
+                continue;
+            const Node& nd = m.g.nodes[(size_t)i];
+            switch (nd.op) {
+            case Op::Conv:
+                if (direct_ok[(size_t)i] && nd.out.size() == 1 &&
+                    nd.out[0] >= 0 && nd.out[0] < tt)
+                    positive[(size_t)nd.out[0]] = 1;
+                break;
+            case Op::Split:
+                if (!nd.in.empty() && nd.in[0] >= 0 && nd.in[0] < tt &&
+                    positive[(size_t)nd.in[0]])
+                    for (int t : nd.out)
+                        if (t >= 0 && t < tt) positive[(size_t)t] = 1;
+                break;
+            case Op::MaxPool:
+            case Op::Upsample:
+                if (!nd.in.empty() && nd.in[0] >= 0 && nd.in[0] < tt &&
+                    nd.out.size() == 1 && nd.out[0] >= 0 && nd.out[0] < tt &&
+                    positive[(size_t)nd.in[0]])
+                    positive[(size_t)nd.out[0]] = 1;
+                break;
+            case Op::Concat:
+                if (!nd.in.empty() && nd.out.size() == 1) {
+                    bool all = true;
+                    for (int t : nd.in)
+                        if (t < 0 || t >= tt || !positive[(size_t)t]) all = false;
+                    if (all && nd.out[0] >= 0 && nd.out[0] < tt)
+                        positive[(size_t)nd.out[0]] = 1;
+                }
+                break;
+            default:
+                break;
+            }
+        }
+
+        struct OffsetDsu {
+            std::vector<int> p;
+            std::vector<char> fixed;
+            explicit OffsetDsu(int n) : p((size_t)n), fixed((size_t)n, 0) {
+                for (int i = 0; i < n; i++) p[(size_t)i] = i;
+            }
+            int find(int x) {
+                int r = x;
+                while (p[(size_t)r] != r) r = p[(size_t)r];
+                while (p[(size_t)x] != x) {
+                    const int q = p[(size_t)x];
+                    p[(size_t)x] = r;
+                    x = q;
+                }
+                return r;
+            }
+            void force(int x) {
+                if (x >= 0 && x < (int)p.size()) fixed[(size_t)find(x)] = 1;
+            }
+            bool is_fixed(int x) { return fixed[(size_t)find(x)] != 0; }
+            void unite(int a, int b) {
+                a = find(a);
+                b = find(b);
+                if (a == b) return;
+                p[(size_t)b] = a;
+                fixed[(size_t)a] |= fixed[(size_t)b];
+            }
+        };
+        OffsetDsu dsu(tt);
+
+        auto force_all = [&](const Node& nd) {
+            for (int t : nd.in)
+                if (t >= 0 && t < tt) dsu.force(t);
+            for (int t : nd.out)
+                if (t >= 0 && t < tt) dsu.force(t);
+        };
+
+        // Graph inputs, constants and observable tensors have no offset. We
+        // also require every non-feature Conv input to stay 0.
+        for (int t = 0; t < tt; t++)
+            if (producer_[(size_t)t] < 0 || observable[(size_t)t]) dsu.force(t);
+        if (m.input_tid >= 0 && m.input_tid < tt) dsu.force(m.input_tid);
+
+        struct AddTriple {
+            int y, a, b;
+        };
+        std::vector<AddTriple> add_nodes;
+        for (int i = 0; i < nn; i++) {
+            const Node& nd = m.g.nodes[(size_t)i];
+            if (handled[(size_t)i] || quant_nodes_.count(i) ||
+                fused_conv_node_.count(i) || fused_add_nodes_.count(i)) {
+                force_all(nd);
+                continue;
+            }
+            switch (nd.op) {
+            case Op::Conv: {
+                if (!direct_ok[(size_t)i])
+                    for (int t : nd.out) dsu.force(t);
+                if (nd.in.empty()) break;
+                const TensorDesc in_d = m.D(nd.in[0]);
+                if (nd.in.size() < 3 || !nd.conv.bias ||
+                    (in_d.c == 3 && nd.in[0] == m.input_tid))
+                    dsu.force(nd.in[0]);
+                for (std::size_t k = 1; k < nd.in.size(); k++)
+                    dsu.force(nd.in[k]);
+                break;
+            }
+            case Op::Split:
+                if (nd.in.size() == 1 && nd.in[0] >= 0 && nd.in[0] < tt) {
+                    for (int t : nd.out)
+                        if (t >= 0 && t < tt) dsu.unite(nd.in[0], t);
+                } else {
+                    force_all(nd);
+                }
+                break;
+            case Op::Concat: {
+                bool ok = !nd.in.empty();
+                for (int t : nd.in)
+                    if (t < 0 || t >= tt) ok = false;
+                for (int t : nd.out)
+                    if (t < 0 || t >= tt) ok = false;
+                if (ok) {
+                    const int base = nd.in[0];
+                    for (int t : nd.in) dsu.unite(base, t);
+                    for (int t : nd.out) dsu.unite(base, t);
+                } else {
+                    force_all(nd);
+                }
+                break;
+            }
+            case Op::Add:
+                if (nd.in.size() != 2 || nd.out.size() != 1 ||
+                    nd.in[0] < 0 || nd.in[1] < 0 || nd.out[0] < 0 ||
+                    nd.in[0] >= tt || nd.in[1] >= tt || nd.out[0] >= tt) {
+                    force_all(nd);
+                } else {
+                    add_nodes.push_back({nd.out[0], nd.in[0], nd.in[1]});
+                }
+                break;
+            case Op::MaxPool:
+            case Op::Upsample:
+                if (nd.in.size() == 1 && nd.out.size() == 1 &&
+                    nd.in[0] >= 0 && nd.in[0] < tt &&
+                    nd.out[0] >= 0 && nd.out[0] < tt &&
+                    positive[(size_t)nd.in[0]]) {
+                    dsu.unite(nd.in[0], nd.out[0]);
+                } else {
+                    force_all(nd);
+                }
+                break;
+            default:
+                force_all(nd);
+                break;
+            }
+        }
+
+        // Add constraints: y = a XOR b and not(a && b), where a/b are the
+        // input labels. Simplify fixed/equal cases, then solve the remaining
+        // components by enumeration.
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            std::vector<AddTriple> next;
+            next.reserve(add_nodes.size());
+            for (AddTriple c : add_nodes) {
+                const int y = dsu.find(c.y);
+                const int a = dsu.find(c.a);
+                const int b = dsu.find(c.b);
+                if (dsu.is_fixed(y)) {
+                    if (!dsu.is_fixed(a)) { dsu.force(a); changed = true; }
+                    if (!dsu.is_fixed(b)) { dsu.force(b); changed = true; }
+                    continue;
+                }
+                const bool fa = dsu.is_fixed(a);
+                const bool fb = dsu.is_fixed(b);
+                if (fa && fb) {
+                    if (!dsu.is_fixed(y)) { dsu.force(y); changed = true; }
+                    continue;
+                }
+                if (fa) {
+                    dsu.unite(y, b);
+                    changed = true;
+                    continue;
+                }
+                if (fb) {
+                    dsu.unite(y, a);
+                    changed = true;
+                    continue;
+                }
+                if (a == b) {
+                    if (!dsu.is_fixed(a)) { dsu.force(a); changed = true; }
+                    if (!dsu.is_fixed(y)) { dsu.force(y); changed = true; }
+                    continue;
+                }
+                if (y == a) {
+                    if (!dsu.is_fixed(b)) { dsu.force(b); changed = true; }
+                    continue;
+                }
+                if (y == b) {
+                    if (!dsu.is_fixed(a)) { dsu.force(a); changed = true; }
+                    continue;
+                }
+                next.push_back({y, a, b});
+            }
+            add_nodes.swap(next);
+        }
+
+        // Objective weight: conversion elements removed by choosing a class
+        // as offset. All producers in the same equality class are enabled or
+        // disabled together.
+        std::vector<double> weight((size_t)tt, 0.0);
+        std::vector<int> source_count((size_t)tt, 0);
+        for (int i = 0; i < nn; i++) {
+            if (!direct_ok[(size_t)i]) continue;
+            const int tid = direct_tid[(size_t)i];
+            const int r = dsu.find(tid);
+            if (dsu.is_fixed(r)) continue;
+            const TensorDesc od = m.D(tid);
+            weight[(size_t)r] += (double)od.c * (double)od.h * (double)od.w;
+            source_count[(size_t)r]++;
+        }
+
+        std::map<int, int> comp_index;
+        std::vector<int> var_root;
+        auto add_var = [&](int root) {
+            auto it = comp_index.find(root);
+            if (it != comp_index.end()) return it->second;
+            const int id = (int)comp_index.size();
+            comp_index[root] = id;
+            var_root.push_back(root);
+            return id;
+        };
+        struct AddCon {
+            int y, a, b;
+        };
+        std::vector<AddCon> cons;
+        for (const AddTriple& c : add_nodes) {
+            AddCon d;
+            d.y = add_var(dsu.find(c.y));
+            d.a = add_var(dsu.find(c.a));
+            d.b = add_var(dsu.find(c.b));
+            cons.push_back(d);
+        }
+
+        const int nv = (int)var_root.size();
+        OffsetDsu cdsu(nv);
+        for (const AddCon& c : cons) {
+            cdsu.unite(c.y, c.a);
+            cdsu.unite(c.y, c.b);
+        }
+        std::map<int, std::vector<int>> groups;
+        for (int i = 0; i < nv; i++) groups[cdsu.find(i)].push_back(i);
+        std::map<int, std::vector<AddCon>> group_cons;
+        for (const AddCon& c : cons)
+            group_cons[cdsu.find(c.y)].push_back(c);
+
+        std::map<int, int> root_label;
+        for (const auto& kv : groups) {
+            const std::vector<int>& g = kv.second;
+            const int n = (int)g.size();
+            const auto cit = group_cons.find(kv.first);
+            if (n == 0) continue;
+            if (cit == group_cons.end()) {
+                for (int idx : g) root_label[var_root[(size_t)idx]] = 0;
+                continue;
+            }
+            std::vector<int> local((size_t)nv, -1);
+            for (int bit = 0; bit < n; bit++) local[(size_t)g[(size_t)bit]] = bit;
+            std::vector<AddCon> lc;
+            for (const AddCon& c : cit->second)
+                lc.push_back({local[(size_t)c.y], local[(size_t)c.a],
+                              local[(size_t)c.b]});
+            if (n > 22) {
+                // Defensive fallback for an unexpectedly large component:
+                // keep the zero assignment rather than risk exponential time.
+                for (int idx : g) root_label[var_root[(size_t)idx]] = 0;
+                continue;
+            }
+            const std::uint64_t limit = std::uint64_t{1} << n;
+            double best_w = -1.0;
+            int best_sources = 1 << 30;
+            std::uint64_t best_mask = 0;
+            for (std::uint64_t mask = 0; mask < limit; mask++) {
+                bool ok = true;
+                for (const AddCon& c : lc) {
+                    const int y = (int)((mask >> c.y) & 1u);
+                    const int a = (int)((mask >> c.a) & 1u);
+                    const int b = (int)((mask >> c.b) & 1u);
+                    if ((a && b) || y != (a ^ b)) { ok = false; break; }
+                }
+                if (!ok) continue;
+                double w = 0.0;
+                int sc = 0;
+                for (int bit = 0; bit < n; bit++) {
+                    if (!((mask >> bit) & 1u)) continue;
+                    const int root = var_root[(size_t)g[(size_t)bit]];
+                    w += weight[(size_t)root];
+                    sc += source_count[(size_t)root];
+                }
+                if (w > best_w + 1e-9 ||
+                    (std::fabs(w - best_w) <= 1e-9 && sc < best_sources)) {
+                    best_w = w;
+                    best_sources = sc;
+                    best_mask = mask;
+                }
+            }
+            for (int bit = 0; bit < n; bit++)
+                root_label[var_root[(size_t)g[(size_t)bit]]] =
+                    (int)((best_mask >> bit) & 1u);
+        }
+
+        std::vector<char> label((size_t)tt, 0);
+        for (int t = 0; t < tt; t++) {
+            const int r = dsu.find(t);
+            if (dsu.is_fixed(r)) continue;
+            const auto it = root_label.find(r);
+            if (it != root_label.end())
+                label[(size_t)t] = (char)it->second;
+            else if (weight[(size_t)r] > 0.0)
+                label[(size_t)t] = 1;
+        }
+
+        for (int i = 0; i < nn; i++) {
+            const Node& nd = m.g.nodes[(size_t)i];
+            if (nd.op != Op::Conv) continue;
+            if (direct_ok[(size_t)i] && nd.out.size() == 1 &&
+                nd.out[0] >= 0 && nd.out[0] < tt &&
+                label[(size_t)nd.out[0]])
+                direct_silu_conv_.insert(i);
+            if (!nd.in.empty() && nd.in[0] >= 0 && nd.in[0] < tt &&
+                label[(size_t)nd.in[0]])
+                offset_input_conv_.insert(i);
         }
     }
 
@@ -1593,7 +1934,8 @@ private:
         const bool direct_silu = direct_silu_conv_.count(node_idx) != 0;
         attrs.silu_direct_offset = direct_silu;
         if (offset_input_conv_.count(node_idx)) {
-            // The producer wrote y + offset; pad the borders with the same
+            // The input tensor carries y + offset (directly, or propagated
+            // through Split/Add/Concat/MaxPool); pad the borders with the same
             // value so the constant bias correction below is exact everywhere.
             attrs.input_offset = rknpu::kSiluDirectOutputOffset;
         }
@@ -1646,11 +1988,11 @@ private:
             b_host = &scaled_b;
         }
 
-        // A direct-offset SiLU producer writes y + kSiluDirectOutputOffset.
-        // Remove that constant by subtracting offset * sum(input weights)
-        // from this conv's per-output bias. The summation covers all input
-        // channels (or each depthwise group), since every input channel
-        // carries the same offset.
+        // An offset tensor carries y + kSiluDirectOutputOffset, from a direct
+        // SiLU producer or propagated through Split/Add/Concat/MaxPool. Remove
+        // that constant by subtracting offset * sum(input weights) from this
+        // conv's per-output bias. The summation covers all input channels (or
+        // each depthwise group), since every input channel carries the offset.
         std::vector<float> offset_b;
         if (offset_input_conv_.count(node_idx)) {
             if (oc <= 0 || w_host->size() % (size_t)oc != 0)
