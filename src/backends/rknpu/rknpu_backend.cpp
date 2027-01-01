@@ -942,19 +942,6 @@ private:
         const int nn = (int)m.g.nodes.size();
         const int tt = (int)m.g.descs.size();
 
-        // The stem layers (top-level outputs 0 and 1) can have pre-activations
-        // far above the direct LUT's ~64 output ceiling (up to ~198 on the
-        // current YOLO models), so keep those and all graph outputs in the
-        // normal two-pass form. Later layer outputs may carry the offset because
-        // get() compensates it on readback.
-        std::vector<char> forced0((size_t)tt, 0);
-        for (int tid : m.g.outputs)
-            if (tid >= 0 && tid < tt) forced0[(size_t)tid] = 1;
-        for (int li = 0; li < (int)m.layer_out.size() && li < 2; li++) {
-            const int tid = m.layer_out[(size_t)li];
-            if (tid >= 0 && tid < tt) forced0[(size_t)tid] = 1;
-        }
-
         // Direct producers: SiLU convolutions that the host-weight API can
         // lower without input-channel tiling.
         std::vector<char> direct_ok((size_t)nn, 0);
@@ -973,7 +960,11 @@ private:
             const TensorDesc out_d = m.D(tid);
             if (out_d.c % 4 != 0) continue;
             if (nd.conv.groups != 1 && nd.conv.groups != in_d.c) continue;
-            if (in_d.c == 3 && nd.in[0] == m.input_tid) continue;
+            const bool compact_stem = in_d.c == 3 && nd.in[0] == m.input_tid;
+            // Only narrow (<=16 channel) compact stems use the mid-range Q9
+            // LUT; wider stems measured activations above 128 on some images
+            // and stay on the two-pass path.
+            if (compact_stem && out_d.c > 16) continue;
             const bool depthwise = nd.conv.groups == in_d.c &&
                                    nd.conv.groups == out_d.c;
             if (device_->conv2d_requires_channel_tiling(
@@ -984,6 +975,29 @@ private:
                 continue;
             direct_ok[(size_t)i] = 1;
             direct_tid[(size_t)i] = tid;
+        }
+
+        // The stem layer 1 and graph outputs stay in the normal two-pass form:
+        // their pre-activations can exceed the direct LUT ceiling (up to ~198).
+        // Layer 0 may carry the offset only when it is a narrow compact C=3
+        // stem that the direct planner selected above.
+        std::vector<char> forced0((size_t)tt, 0);
+        for (int tid : m.g.outputs)
+            if (tid >= 0 && tid < tt) forced0[(size_t)tid] = 1;
+        for (int li = 0; li < (int)m.layer_out.size() && li < 2; li++) {
+            const int tid = m.layer_out[(size_t)li];
+            if (tid < 0 || tid >= tt) continue;
+            bool stem_direct = false;
+            if (li == 0) {
+                const int p = producer_[(size_t)tid];
+                if (p >= 0 && p < nn && direct_ok[(size_t)p]) {
+                    const Node& pn = m.g.nodes[(size_t)p];
+                    stem_direct = pn.op == Op::Conv && pn.in.size() >= 2 &&
+                                  pn.in[0] == m.input_tid &&
+                                  m.D(pn.in[0]).c == 3 && m.D(tid).c <= 16;
+                }
+            }
+            if (!stem_direct) forced0[(size_t)tid] = 1;
         }
 
         // If a label-1 tensor is guaranteed positive, zero-padded MaxPool and
@@ -2223,6 +2237,7 @@ private:
         }
 
         const bool compact_c3 = in.c == 3 && nd.in[0] == m.input_tid;
+        attrs.silu_direct_mid = direct_silu && compact_c3 && od.c <= 16;
         const auto fused = fused_conv_node_.find(node_idx);
         // Only the Conv->Conv keep-scaled pairs use the custom LUT: their output
         // scale is folded into the consumer's weights and does not add an extra
@@ -2299,7 +2314,14 @@ private:
             wb.write(packed.data(), packed.size() * sizeof(uint16_t));
             weight_keep_.push_back(wb);
             Buffer bias = device_->allocate((size_t)oc * sizeof(float));
-            bias.write(b_host->data(), (size_t)oc * sizeof(float));
+            if (direct_silu) {
+                std::vector<float> shifted(*b_host);
+                const float shift = device_->conv_silu_bias_shift();
+                for (float& v : shifted) v += shift;
+                bias.write(shifted.data(), (size_t)oc * sizeof(float));
+            } else {
+                bias.write(b_host->data(), (size_t)oc * sizeof(float));
+            }
             bias_keep_.push_back(bias);
             const Tensor out = alloc_feature_slot(nd.out[0]);
             program_->conv2d_compact_c3(input_compact_, (uint32_t)in.h, (uint32_t)in.w, wb, bias, out, attrs);
