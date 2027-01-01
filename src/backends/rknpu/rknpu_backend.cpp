@@ -161,6 +161,7 @@ public:
         fused_conv_out_to_add_out_.clear();
         scaled_silu_keep_.clear();
         direct_silu_conv_.clear();
+        direct_wide_conv_.clear();
         offset_input_conv_.clear();
         offset_tensors_.assign(m.tensors.size(), 0);
         conv_input_restore_.clear();
@@ -937,6 +938,7 @@ private:
         const char* env = getenv("YOLO_RKNPU_DIRECT_SILU");
         if (env && *env && atoi(env) == 0) return;
         direct_silu_conv_.clear();
+        direct_wide_conv_.clear();
         offset_input_conv_.clear();
         offset_tensors_.assign(m.tensors.size(), 0);
         const int nn = (int)m.g.nodes.size();
@@ -966,6 +968,7 @@ private:
             // compact stem is bias + sum of its positive weights.  Enable the
             // stem only when that bound fits the Q9 range with headroom
             // (yolo26s reaches 653 and yolo11s 231, so both stay two-pass).
+            bool stem_wide = false;
             if (compact_stem) {
                 const yolo::Tensor& stem_w = m.T(nd.in[1]);
                 const yolo::Tensor& stem_b = m.T(nd.in[2]);
@@ -982,7 +985,8 @@ private:
                     }
                     if (s > max_act) max_act = s;
                 }
-                if (!(max_act <= 126.0)) continue;
+                if (!(max_act <= 252.0)) continue;
+                stem_wide = max_act > 126.0;
             }
             const bool depthwise = nd.conv.groups == in_d.c &&
                                    nd.conv.groups == out_d.c;
@@ -994,6 +998,7 @@ private:
                 continue;
             direct_ok[(size_t)i] = 1;
             direct_tid[(size_t)i] = tid;
+            if (stem_wide) direct_wide_conv_.insert(i);
         }
 
         // The stem layer 1 and graph outputs stay in the normal two-pass form:
@@ -2256,7 +2261,10 @@ private:
         }
 
         const bool compact_c3 = in.c == 3 && nd.in[0] == m.input_tid;
-        attrs.silu_direct_mid = direct_silu && compact_c3;
+        if (direct_silu && compact_c3) {
+            attrs.silu_direct_wide = direct_wide_conv_.count(node_idx) != 0;
+            attrs.silu_direct_mid = !attrs.silu_direct_wide;
+        }
         const auto fused = fused_conv_node_.find(node_idx);
         // Only the Conv->Conv keep-scaled pairs use the custom LUT: their output
         // scale is folded into the consumer's weights and does not add an extra
@@ -2529,6 +2537,7 @@ private:
     std::set<int> scaled_silu_keep_;
     std::set<int> conv_input_restore_;
     std::set<int> direct_silu_conv_;
+    std::set<int> direct_wide_conv_;
     std::set<int> offset_input_conv_;
     // Tensors whose stored NPU value carries kSiluDirectOutputOffset; get()
     // subtracts it so callers always see the logical output value.
