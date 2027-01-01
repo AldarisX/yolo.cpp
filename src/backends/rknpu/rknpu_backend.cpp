@@ -88,6 +88,7 @@ struct AttentionInfo {
     int flat_node = -1;
     int vflat_node = -1;
     int pe_node = -1;
+    int add_node = -1;
     int nh = 0, kd = 0, hd = 0, T = 0;
     float scale = 1.f;
     bool q_scaled = false;  // Q channels were pre-scaled by scale/2
@@ -692,6 +693,20 @@ private:
                     break;
                 }
             }
+            if (a.pe_node >= 0) {
+                const int flat_tid = m.g.nodes[(size_t)a.flat_node].out[0];
+                const int pe_tid = m.g.nodes[(size_t)a.pe_node].out[0];
+                for (int j : consumers_[flat_tid]) {
+                    const Node& nd = m.g.nodes[(size_t)j];
+                    if (nd.op != Op::Add || nd.in.size() != 2) continue;
+                    const int other = nd.in[0] == flat_tid ? nd.in[1] :
+                                      (nd.in[1] == flat_tid ? nd.in[0] : -1);
+                    if (other == pe_tid) {
+                        a.add_node = j;
+                        break;
+                    }
+                }
+            }
             const TensorDesc flat_desc = m.D(m.g.nodes[(size_t)a.flat_node].out[0]);
             if (vin.h != flat_desc.h || vin.w != flat_desc.w || vin.h * vin.w != a.T)
                 fail(tag + ": rknpu attention spatial shape is inconsistent");
@@ -732,7 +747,7 @@ private:
 
             const int ids[] = {a.view_node, a.split_node, a.qT_node, a.qk_node, a.scale_node,
                                a.softmax_node, a.attnT_node, a.vattn_node, a.flat_node, a.vflat_node,
-                               a.pe_node};
+                               a.pe_node, a.add_node};
             for (int idx : ids) {
                 if (idx < 0) continue;
                 if (handled[(size_t)idx])
@@ -1834,6 +1849,10 @@ private:
         // replace the small MatMul for T values that are not 32-aligned.
         const bool pv_conv = attn_conv &&
             device_->matmul_b_as_conv_weight_supported((uint32_t)pv_k, (uint32_t)hd);
+        const int flat_tid = m.g.nodes[(size_t)a.flat_node].out[0];
+        const bool fuse_add = a.add_node >= 0 && pv_conv &&
+            hd % 8 == 0 && (pv_k == 8 || pv_k % 16 == 0) &&
+            consumers_[flat_tid].size() == 1;
 
         // All heads and the final concat stay in the current program chunk.
         // Each head's q branch (qT, QK, softmax, probsT) and v branch (vT,
@@ -1863,6 +1882,17 @@ private:
         // the first batch as one more lane instead of a separate slice.
         program_->begin_batch_lane();
         program_->concat(vh_ptrs, v_flat);
+        // The depthwise position-encoding conv reads only vflat.  Run it
+        // immediately after the concat in this lane so the pe output is
+        // available to the PV batch, where it becomes each head's residual.
+        if (a.pe_node >= 0) {
+            try {
+                lower_conv(m, a.pe_node);
+            } catch (const rknpu::Error& e) {
+                fail(strfmt("rknpu: node %s (position encoding): %s",
+                            m.g.nodes[(size_t)a.pe_node].name.c_str(), e.what()));
+            }
+        }
         program_->end_batch_lane();
         for (int h = 0; h < nh; h++) {
             AttnHead& ah = heads[(std::size_t)h];
@@ -1942,6 +1972,11 @@ private:
             probs_pieces.push_back({ah.probs, false});
             attnT_pieces.push_back({ah.probs_t, false});
         }
+        Buffer zero_bias;
+        if (fuse_add) {
+            zero_bias = device_->allocate((size_t)hd * sizeof(float));
+            bias_keep_.push_back(zero_bias);
+        }
         program_->begin_parallel_batch();
         for (int h = 0; h < nh; h++) {
             AttnHead& ah = heads[(std::size_t)h];
@@ -1954,7 +1989,17 @@ private:
                     ? device_->create_feature_view(
                           ah.probs_t.buffer(), Shape({k_pad, H, W}))
                     : device_->reshape_feature(ah.probs_t, Shape({T, H, W}));
-                program_->conv2d(probs_t_grid, ah.vB, out_grid, mm_conv);
+                if (fuse_add) {
+                    Tensor pe_out = feature_of(
+                        m.g.nodes[(size_t)a.pe_node].out[0]);
+                    Tensor pe_slice = device_->create_feature_channel_view(
+                        pe_out.buffer(), Shape({hd, H, W}),
+                        (uint32_t)(h * hd));
+                    program_->conv2d_add(probs_t_grid, ah.vB, zero_bias,
+                                         pe_slice, out_grid, mm_conv);
+                } else {
+                    program_->conv2d(probs_t_grid, ah.vB, out_grid, mm_conv);
+                }
                 out = device_->reshape_feature(out_grid, Shape({hd, T, 1}));
             } else {
                 out = device_->reshape_feature(out_grid, Shape({hd, T, 1}));
@@ -1963,21 +2008,24 @@ private:
             vattn_pieces.push_back({out, false});
             program_->end_batch_lane();
         }
-        // The depthwise position-encoding conv only reads vflat, which the
-        // first batch already produced; it is independent of the per-head PV
-        // convs, so run it as one more lane of this batch instead of a later
-        // serial slice.
-        if (a.pe_node >= 0) {
-            program_->begin_batch_lane();
-            try {
-                lower_conv(m, a.pe_node);
-            } catch (const rknpu::Error& e) {
-                fail(strfmt("rknpu: node %s (position encoding): %s",
-                            m.g.nodes[(size_t)a.pe_node].name.c_str(), e.what()));
-            }
-            program_->end_batch_lane();
-        }
         program_->end_parallel_batch();
+
+        {
+            Slot& s = slots_[(size_t)m.g.nodes[(size_t)a.flat_node].out[0]];
+            s.kind = Slot::Kind::Feature;
+            s.feature = flat;
+        }
+        if (a.add_node >= 0) {
+            if (fuse_add) {
+                Slot& s = slots_[(size_t)m.g.nodes[(size_t)a.add_node].out[0]];
+                s.kind = Slot::Kind::Feature;
+                s.feature = flat;
+                s.read_scale = 1.f;
+                s.pieces.clear();
+            } else {
+                lower_binary(m, m.g.nodes[(size_t)a.add_node], BinaryOp::Add);
+            }
+        }
 
         set_pieces(m.g.nodes[(size_t)a.qT_node].out[0], std::move(qT_pieces));
         const int qk_out = m.g.nodes[(size_t)a.qk_node].out[0];
@@ -1989,11 +2037,6 @@ private:
         set_pieces(m.g.nodes[(size_t)a.attnT_node].out[0], std::move(attnT_pieces));
         set_pieces(m.g.nodes[(size_t)a.vattn_node].out[0], std::move(vattn_pieces));
 
-        {
-            Slot& s = slots_[(size_t)m.g.nodes[(size_t)a.flat_node].out[0]];
-            s.kind = Slot::Kind::Feature;
-            s.feature = flat;
-        }
     }
 
     void plan_lane_batches(Model& m, const std::vector<char>& handled,
