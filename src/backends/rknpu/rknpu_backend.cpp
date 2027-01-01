@@ -87,6 +87,7 @@ struct AttentionInfo {
     int vattn_node = -1;
     int flat_node = -1;
     int vflat_node = -1;
+    int pe_node = -1;
     int nh = 0, kd = 0, hd = 0, T = 0;
     float scale = 1.f;
     bool q_scaled = false;  // Q channels were pre-scaled by scale/2
@@ -679,6 +680,17 @@ private:
                 }
             }
             if (a.vflat_node < 0) fail(tag + ": rknpu attention graph has no vflat Reshape");
+            for (int j : consumers_[(size_t)m.g.nodes[(size_t)a.vflat_node].out[0]]) {
+                if (m.g.nodes[(size_t)j].op != Op::Conv) continue;
+                const Node& pe = m.g.nodes[(size_t)j];
+                // Only the depthwise position-encoding conv is folded into
+                // the PV batch: depthwise convs are never residual-fused, so
+                // it cannot depend on the flat result produced by that batch.
+                if (pe.in.size() >= 2 && pe.conv.groups == m.D(pe.in[0]).c) {
+                    a.pe_node = j;
+                    break;
+                }
+            }
             const TensorDesc flat_desc = m.D(m.g.nodes[(size_t)a.flat_node].out[0]);
             if (vin.h != flat_desc.h || vin.w != flat_desc.w || vin.h * vin.w != a.T)
                 fail(tag + ": rknpu attention spatial shape is inconsistent");
@@ -718,8 +730,10 @@ private:
             }
 
             const int ids[] = {a.view_node, a.split_node, a.qT_node, a.qk_node, a.scale_node,
-                               a.softmax_node, a.attnT_node, a.vattn_node, a.flat_node, a.vflat_node};
+                               a.softmax_node, a.attnT_node, a.vattn_node, a.flat_node, a.vflat_node,
+                               a.pe_node};
             for (int idx : ids) {
+                if (idx < 0) continue;
                 if (handled[(size_t)idx])
                     fail(tag + ": rknpu attention nodes overlap with another attention block");
                 handled[(size_t)idx] = 1;
@@ -1909,6 +1923,20 @@ private:
                 program_->matmul_native_a(ah.probs_t, ah.vB, out);
             }
             vattn_pieces.push_back({out, false});
+            program_->end_batch_lane();
+        }
+        // The depthwise position-encoding conv only reads vflat, which the
+        // first batch already produced; it is independent of the per-head PV
+        // convs, so run it as one more lane of this batch instead of a later
+        // serial slice.
+        if (a.pe_node >= 0) {
+            program_->begin_batch_lane();
+            try {
+                lower_conv(m, a.pe_node);
+            } catch (const rknpu::Error& e) {
+                fail(strfmt("rknpu: node %s (position encoding): %s",
+                            m.g.nodes[(size_t)a.pe_node].name.c_str(), e.what()));
+            }
             program_->end_batch_lane();
         }
         program_->end_parallel_batch();
