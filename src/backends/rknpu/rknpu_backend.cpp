@@ -961,10 +961,29 @@ private:
             if (out_d.c % 4 != 0) continue;
             if (nd.conv.groups != 1 && nd.conv.groups != in_d.c) continue;
             const bool compact_stem = in_d.c == 3 && nd.in[0] == m.input_tid;
-            // Only narrow (<=16 channel) compact stems use the mid-range Q9
-            // LUT; wider stems measured activations above 128 on some images
-            // and stay on the two-pass path.
-            if (compact_stem && out_d.c > 16) continue;
+            // The direct Q9 LUT saturates above ~128.  The model input is
+            // normalised to [0,1], so the worst-case pre-activation of a
+            // compact stem is bias + sum of its positive weights.  Enable the
+            // stem only when that bound fits the Q9 range with headroom
+            // (yolo26s reaches 653 and yolo11s 231, so both stay two-pass).
+            if (compact_stem) {
+                const yolo::Tensor& stem_w = m.T(nd.in[1]);
+                const yolo::Tensor& stem_b = m.T(nd.in[2]);
+                if (stem_w.host.size() % (size_t)out_d.c != 0 ||
+                    stem_b.host.size() != (size_t)out_d.c)
+                    continue;
+                const size_t per = stem_w.host.size() / (size_t)out_d.c;
+                double max_act = -1e30;
+                for (int o = 0; o < out_d.c; ++o) {
+                    double s = stem_b.host[(size_t)o];
+                    for (size_t z = 0; z < per; ++z) {
+                        const double w = stem_w.host[(size_t)o * per + z];
+                        if (w > 0.0) s += w;
+                    }
+                    if (s > max_act) max_act = s;
+                }
+                if (!(max_act <= 126.0)) continue;
+            }
             const bool depthwise = nd.conv.groups == in_d.c &&
                                    nd.conv.groups == out_d.c;
             if (device_->conv2d_requires_channel_tiling(
@@ -994,7 +1013,7 @@ private:
                     const Node& pn = m.g.nodes[(size_t)p];
                     stem_direct = pn.op == Op::Conv && pn.in.size() >= 2 &&
                                   pn.in[0] == m.input_tid &&
-                                  m.D(pn.in[0]).c == 3 && m.D(tid).c <= 16;
+                                  m.D(pn.in[0]).c == 3;
                 }
             }
             if (!stem_direct) forced0[(size_t)tid] = 1;
@@ -2237,7 +2256,7 @@ private:
         }
 
         const bool compact_c3 = in.c == 3 && nd.in[0] == m.input_tid;
-        attrs.silu_direct_mid = direct_silu && compact_c3 && od.c <= 16;
+        attrs.silu_direct_mid = direct_silu && compact_c3;
         const auto fused = fused_conv_node_.find(node_idx);
         // Only the Conv->Conv keep-scaled pairs use the custom LUT: their output
         // scale is folded into the consumer's weights and does not add an extra
