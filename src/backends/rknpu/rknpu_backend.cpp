@@ -163,6 +163,7 @@ public:
         scaled_silu_keep_.clear();
         direct_silu_conv_.clear();
         direct_wide_conv_.clear();
+        direct_q6_conv_.clear();
         offset_input_conv_.clear();
         offset_tensors_.assign(m.tensors.size(), 0);
         conv_input_restore_.clear();
@@ -955,8 +956,11 @@ private:
         if (scaled_silu_enabled_) return;
         const char* env = getenv("YOLO_RKNPU_DIRECT_SILU");
         if (env && *env && atoi(env) == 0) return;
+        const char* q6_env = getenv("YOLO_RKNPU_DIRECT_Q6");
+        const bool q6_enabled = !(q6_env && *q6_env && atoi(q6_env) == 0);
         direct_silu_conv_.clear();
         direct_wide_conv_.clear();
+        direct_q6_conv_.clear();
         offset_input_conv_.clear();
         offset_tensors_.assign(m.tensors.size(), 0);
         const int nn = (int)m.g.nodes.size();
@@ -981,12 +985,12 @@ private:
             if (out_d.c % 4 != 0) continue;
             if (nd.conv.groups != 1 && nd.conv.groups != in_d.c) continue;
             const bool compact_stem = in_d.c == 3 && nd.in[0] == m.input_tid;
-            // The direct Q9 LUT saturates above ~128.  The model input is
-            // normalised to [0,1], so the worst-case pre-activation of a
-            // compact stem is bias + sum of its positive weights.  Enable the
-            // stem only when that bound fits the Q9 range with headroom
-            // (yolo26s reaches 653 and yolo11s 231, so both stay two-pass).
+            // The model input is normalised to [0,1], so the worst-case
+            // pre-activation of a compact stem is bias + sum of its positive
+            // weights.  Pick the default Q10 table up to 126, Q9 up to 252,
+            // Q8 up to 252, and Q6 (range ~1000) when that bound fits.
             bool stem_wide = false;
+            bool stem_q6 = false;
             if (compact_stem) {
                 const yolo::Tensor& stem_w = m.T(nd.in[1]);
                 const yolo::Tensor& stem_b = m.T(nd.in[2]);
@@ -1003,8 +1007,10 @@ private:
                     }
                     if (s > max_act) max_act = s;
                 }
-                if (!(max_act <= 252.0)) continue;
-                stem_wide = max_act > 126.0;
+                if (!(max_act <= 1000.0)) continue;
+                stem_q6 = max_act > 252.0;
+                if (stem_q6 && !q6_enabled) continue;
+                stem_wide = max_act > 126.0 && !stem_q6;
             }
             const bool depthwise = nd.conv.groups == in_d.c &&
                                    nd.conv.groups == out_d.c;
@@ -1016,7 +1022,8 @@ private:
                 continue;
             direct_ok[(size_t)i] = 1;
             direct_tid[(size_t)i] = tid;
-            if (stem_wide) direct_wide_conv_.insert(i);
+            if (stem_q6) direct_q6_conv_.insert(i);
+            else if (stem_wide) direct_wide_conv_.insert(i);
         }
 
         // The stem layer 1 and graph outputs stay in the normal two-pass form:
@@ -2442,8 +2449,11 @@ private:
 
         const bool compact_c3 = in.c == 3 && nd.in[0] == m.input_tid;
         if (direct_silu && compact_c3) {
-            attrs.silu_direct_wide = direct_wide_conv_.count(node_idx) != 0;
-            attrs.silu_direct_mid = !attrs.silu_direct_wide;
+            attrs.silu_direct_q6 = direct_q6_conv_.count(node_idx) != 0;
+            attrs.silu_direct_wide = !attrs.silu_direct_q6 &&
+                                     direct_wide_conv_.count(node_idx) != 0;
+            attrs.silu_direct_mid =
+                !attrs.silu_direct_q6 && !attrs.silu_direct_wide;
         }
         const auto fused = fused_conv_node_.find(node_idx);
         // Only the Conv->Conv keep-scaled pairs use the custom LUT: their output
@@ -2724,6 +2734,7 @@ private:
     std::set<int> conv_input_restore_;
     std::set<int> direct_silu_conv_;
     std::set<int> direct_wide_conv_;
+    std::set<int> direct_q6_conv_;
     std::set<int> offset_input_conv_;
     // Tensors whose stored NPU value carries kSiluDirectOutputOffset; get()
     // subtracts it so callers always see the logical output value.
