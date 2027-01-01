@@ -173,6 +173,8 @@ public:
         quant_nodes_.clear();
         quant_conv_.clear();
         lane_batches_.clear();
+        maxpool_chains_.clear();
+        maxpool_keep_.clear();
 
         const int nn = (int)m.g.nodes.size();
         producer_.assign(m.tensors.size(), -1);
@@ -264,6 +266,7 @@ public:
             is_chunk_start[(size_t)e] = 1;
             e += chunk_size;
         }
+        plan_maxpool_chain(m, handled, is_chunk_start, nn);
         plan_lane_batches(m, handled, is_chunk_start, nn);
         for (int i = 0; i < nn; i++) {
             const bool quant = quant_nodes_.count(i) && !handled[(size_t)i] &&
@@ -2183,6 +2186,140 @@ private:
         }
     }
 
+    void plan_maxpool_chain(Model& m, std::vector<char>& handled,
+                            const std::vector<char>& is_chunk_start, int nn) {
+        const char* env = getenv("YOLO_RKNPU_FUSE_MAXPOOL");
+        if (env && *env && atoi(env) == 0) return;
+        std::vector<std::vector<int>> mp_consumers(m.tensors.size());
+        for (int i = 0; i < nn; i++) {
+            const Node& nd = m.g.nodes[(size_t)i];
+            if (nd.op != Op::MaxPool || nd.in.size() != 1) continue;
+            const int tid = nd.in[0];
+            if (tid >= 0 && (size_t)tid < mp_consumers.size())
+                mp_consumers[(size_t)tid].push_back(i);
+        }
+        for (int i = 0; i < nn; i++) {
+            const Node& first = m.g.nodes[(size_t)i];
+            if (handled[(size_t)i] || first.op != Op::MaxPool ||
+                first.in.size() != 1 || first.out.size() != 1)
+                continue;
+            const TensorDesc in = m.D(first.in[0]);
+            const TensorDesc out = m.D(first.out[0]);
+            if (in.n != 1 || out.n != 1 || in.c != out.c ||
+                in.h != out.h || in.w != out.w || in.c % 8 != 0 ||
+                in.c < 256 || first.k != 5 || first.s != 1 || first.p != 2)
+                continue;
+            std::vector<int> chain_indices;
+            std::vector<int> outputs{first.out[0]};
+            int cur = i;
+            while (outputs.size() < 3u) {
+                const int prev_out = m.g.nodes[(size_t)cur].out[0];
+                int next = -1;
+                int candidates = 0;
+                for (int j : mp_consumers[(size_t)prev_out]) {
+                    if (j == cur || handled[(size_t)j]) continue;
+                    next = j;
+                    candidates++;
+                }
+                if (candidates != 1 || next < 0) break;
+                if (is_chunk_start[(size_t)next]) break;
+                const Node& nd = m.g.nodes[(size_t)next];
+                if (nd.out.size() != 1 || nd.k != first.k ||
+                    nd.s != first.s || nd.p != first.p)
+                    break;
+                const TensorDesc nd_in = m.D(nd.in[0]);
+                const TensorDesc nd_out = m.D(nd.out[0]);
+                if (nd_in.n != in.n || nd_in.c != in.c || nd_in.h != in.h ||
+                    nd_in.w != in.w || nd_out.n != out.n || nd_out.c != out.c ||
+                    nd_out.h != out.h || nd_out.w != out.w)
+                    break;
+                chain_indices.push_back(next);
+                outputs.push_back(nd.out[0]);
+                cur = next;
+            }
+            if (outputs.size() >= 2u) {
+                for (int j : chain_indices) handled[(size_t)j] = 1;
+                maxpool_chains_[i] = std::move(outputs);
+            }
+        }
+    }
+
+    void lower_maxpool_chain(Model& m, const Node& first,
+                             const std::vector<int>& outputs) {
+        const TensorDesc desc = m.D(first.in[0]);
+        const Tensor input = feature_of(first.in[0]);
+        std::vector<Tensor> out_tensors;
+        out_tensors.reserve(outputs.size());
+        for (int tid : outputs) out_tensors.push_back(alloc_feature_slot(tid));
+        Tensor z1 = make_feature(desc.c, desc.h, desc.w,
+                                 "SPPF maxpool intermediate");
+        Tensor dummy_a = make_feature(8, 1, 4, "SPPF maxpool tail A");
+        Tensor dummy_b = make_feature(8, 1, 4, "SPPF maxpool tail B");
+        const std::vector<float> zeros(32u, 0.f);
+        device_->write_feature(dummy_a, zeros);
+        device_->write_feature(dummy_b, zeros);
+        std::vector<Tensor> tails;
+        for (std::size_t i = 0; i < 2u; ++i)
+            tails.push_back(make_feature(8, 1, 4, "SPPF maxpool tail"));
+        maxpool_keep_.push_back(z1);
+        maxpool_keep_.push_back(dummy_a);
+        maxpool_keep_.push_back(dummy_b);
+        for (const Tensor& t : tails) maxpool_keep_.push_back(t);
+
+        MaxPool2dAttrs pool5;
+        pool5.kernel_h = pool5.kernel_w = 5;
+        pool5.stride_h = pool5.stride_w = 1;
+        pool5.pad_top = pool5.pad_bottom = 2;
+        pool5.pad_left = pool5.pad_right = 2;
+        MaxPool2dAttrs pool8;
+        pool8.kernel_h = pool8.kernel_w = 8;
+        pool8.stride_h = pool8.stride_w = 1;
+        pool8.pad_top = pool8.pad_left = 3;
+        pool8.pad_bottom = pool8.pad_right = 4;
+        MaxPool2dAttrs pool2;
+        pool2.kernel_h = pool2.kernel_w = 2;
+        pool2.stride_h = pool2.stride_w = 1;
+        pool2.pad_top = pool2.pad_left = 1;
+        MaxPool2dAttrs pool6;
+        pool6.kernel_h = pool6.kernel_w = 6;
+        pool6.stride_h = pool6.stride_w = 1;
+        pool6.pad_top = pool6.pad_left = 3;
+        pool6.pad_bottom = pool6.pad_right = 2;
+
+        // Three 5x5 stride-1 padded MaxPools have receptive fields 5x5,
+        // 9x9 and 13x13.  Compute the chain as three independent lanes from
+        // the same input: pool5 directly, pool9 as pool8->pool2, and pool13
+        // as pool8->pool6.  A tiny EW Add tail after each lane keeps the
+        // merged slice from ending on a PPU task (which would force the
+        // driver's cleanup reset).
+        program_->begin_parallel_batch();
+        if (outputs.size() >= 3u) {
+            // Lane A: y1 = pool5(x), y2 = pool5(y1).
+            program_->begin_batch_lane();
+            program_->max_pool2d(input, out_tensors[0], pool5);
+            program_->max_pool2d(out_tensors[0], out_tensors[1], pool5);
+            program_->binary(BinaryOp::Add, dummy_a, dummy_b, tails[0]);
+            program_->end_batch_lane();
+            // Lane B: y3 = pool13(x) = pool6(pool8(x)).
+            program_->begin_batch_lane();
+            program_->max_pool2d(input, z1, pool8);
+            program_->max_pool2d(z1, out_tensors[2], pool6);
+            program_->binary(BinaryOp::Add, dummy_a, dummy_b, tails[1]);
+            program_->end_batch_lane();
+        } else {
+            program_->begin_batch_lane();
+            program_->max_pool2d(input, out_tensors[0], pool5);
+            program_->binary(BinaryOp::Add, dummy_a, dummy_b, tails[0]);
+            program_->end_batch_lane();
+            program_->begin_batch_lane();
+            program_->max_pool2d(input, z1, pool8);
+            program_->max_pool2d(z1, out_tensors[1], pool2);
+            program_->binary(BinaryOp::Add, dummy_a, dummy_b, tails[1]);
+            program_->end_batch_lane();
+        }
+        program_->end_parallel_batch();
+    }
+
     void lower_node(Model& m, int idx) {
         const Node& nd = m.g.nodes[(size_t)idx];
         switch (nd.op) {
@@ -2246,7 +2383,7 @@ private:
                 }
                 break;
             }
-            case Op::MaxPool: lower_maxpool(m, nd); break;
+            case Op::MaxPool: lower_maxpool(m, idx, nd); break;
             case Op::Upsample: lower_upsample(m, nd); break;
             case Op::Reshape: {
                 const TensorDesc in = m.D(nd.in[0]);
@@ -2537,14 +2674,18 @@ private:
         program_->split(in, outs);
     }
 
-    void lower_maxpool(Model& m, const Node& nd) {
+    void lower_maxpool(Model& m, int node_idx, const Node& nd) {
+        auto chain = maxpool_chains_.find(node_idx);
+        if (chain != maxpool_chains_.end()) {
+            lower_maxpool_chain(m, nd, chain->second);
+            return;
+        }
         MaxPool2dAttrs attrs;
         attrs.kernel_h = attrs.kernel_w = (uint32_t)nd.k;
         attrs.stride_h = attrs.stride_w = (uint32_t)nd.s;
         attrs.pad_top = attrs.pad_bottom = attrs.pad_left = attrs.pad_right = (uint32_t)nd.p;
         const Tensor in = feature_of(nd.in[0]);
         const Tensor out = alloc_feature_slot(nd.out[0]);
-        (void)m;
         program_->max_pool2d(in, out, attrs);
     }
 
@@ -2572,6 +2713,8 @@ private:
     std::map<int, std::vector<float>> conv_output_scale_;
     std::map<int, Tensor> prebuilt_slot_;
     std::map<int, LaneBatchPlan> lane_batches_;
+    std::map<int, std::vector<int>> maxpool_chains_;
+    std::vector<Tensor> maxpool_keep_;
     std::set<int> alias_claimed_;
     std::vector<Tensor> concat_buffers_;
     std::map<int, ResidualFusion> fused_conv_node_;
