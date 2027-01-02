@@ -1819,12 +1819,89 @@ private:
         }
 
         // v reshaped to [C=nh*hd, H, W] feeds the position-encoding branch.
-        Tensor v_flat = make_feature(out_desc.c, out_desc.h, out_desc.w, "attention vflat");
+        // When the position-encoding conv consumes only this vflat and is a
+        // plain depthwise conv, split it per head so each head reads its V
+        // channel view directly. This removes the full-vflat concat copy; the
+        // vflat node remains observable as pieces instead of a Feature.
+        const int vflat_tid = m.g.nodes[(size_t)a.vflat_node].out[0];
+        bool per_head_pe = false;
+        Tensor pe_out;
+        std::vector<std::vector<float>> pe_weights, pe_bias;
+        Conv2dAttrs pe_attrs;
+        if (a.pe_node >= 0 &&
+            consumers_[(size_t)vflat_tid].size() == 1 &&
+            consumers_[(size_t)vflat_tid][0] == a.pe_node) {
+            const Node& pe = m.g.nodes[(size_t)a.pe_node];
+            const ConvAttrs pc = pe.conv;
+            const int pe_tid = pe.out[0];
+            const TensorDesc pin = m.D(pe.in[0]);
+            const TensorDesc pout = m.D(pe.out[0]);
+            const int kk = pc.kh * pc.kw;
+            const bool plain =
+                pe.op == Op::Conv && pe.in.size() >= 3 &&
+                pc.kh > 0 && pc.kw > 0 && pc.kh == pc.kw &&
+                pc.sh == pc.sw && pc.sh > 0 && pc.dh == 1 && pc.dw == 1 &&
+                pc.groups == out_desc.c && (pc.act == 0 || pc.act == 1) &&
+                hd % 32 == 0 &&
+                pin.c == out_desc.c && pout.c == out_desc.c &&
+                pin.h == out_desc.h && pin.w == out_desc.w &&
+                pout.h == out_desc.h && pout.w == out_desc.w &&
+                direct_silu_conv_.count(a.pe_node) == 0 &&
+                offset_input_conv_.count(a.pe_node) == 0 &&
+                conv_input_restore_.count(a.pe_node) == 0 &&
+                conv_output_scale_.find(a.pe_node) == conv_output_scale_.end() &&
+                fused_conv_node_.find(a.pe_node) == fused_conv_node_.end() &&
+                fused_conv_out_to_add_out_.count(pe_tid) == 0 &&
+                scaled_silu_keep_.count(a.pe_node) == 0;
+            if (plain) {
+                const yolo::Tensor& wt = m.T(pe.in[1]);
+                const yolo::Tensor& bt = m.T(pe.in[2]);
+                const bool shapes_ok =
+                    wt.desc.n == 1 && wt.desc.c == out_desc.c &&
+                    wt.desc.h == 1 && wt.desc.w == kk &&
+                    bt.desc.n == 1 && bt.desc.c == out_desc.c &&
+                    bt.desc.h == 1 && bt.desc.w == 1 &&
+                    wt.host.size() == (size_t)out_desc.c * (size_t)kk &&
+                    bt.host.size() == (size_t)out_desc.c;
+                if (shapes_ok) {
+                    pe_attrs = Conv2dAttrs{};
+                    pe_attrs.kernel = (uint32_t)pc.kh;
+                    pe_attrs.stride = (uint32_t)pc.sh;
+                    pe_attrs.pad_top = pe_attrs.pad_bottom = (uint32_t)pc.ph;
+                    pe_attrs.pad_left = pe_attrs.pad_right = (uint32_t)pc.pw;
+                    pe_attrs.silu = pc.act == 1;
+                    pe_attrs.depthwise = true;
+                    pe_weights.resize((size_t)nh);
+                    pe_bias.resize((size_t)nh);
+                    for (int h = 0; h < nh; h++) {
+                        const size_t w0 = (size_t)h * (size_t)hd * (size_t)kk;
+                        pe_weights[(size_t)h].assign(
+                            wt.host.data() + w0,
+                            wt.host.data() + w0 + (size_t)hd * (size_t)kk);
+                        const size_t b0 = (size_t)h * (size_t)hd;
+                        pe_bias[(size_t)h].assign(
+                            bt.host.data() + b0,
+                            bt.host.data() + b0 + (size_t)hd);
+                    }
+                    pe_out = alloc_feature_slot(pe_tid);
+                    per_head_pe = true;
+                }
+            }
+        }
+        Tensor v_flat;
         std::vector<const Tensor*> vh_ptrs;
         vh_ptrs.reserve((size_t)nh);
         for (int h = 0; h < nh; h++) vh_ptrs.push_back(&vh[(size_t)h]);
-        {
-            Slot& s = slots_[(size_t)m.g.nodes[(size_t)a.vflat_node].out[0]];
+        if (per_head_pe) {
+            std::vector<FeaturePiece> pv_flat;
+            pv_flat.reserve((size_t)nh);
+            for (int h = 0; h < nh; h++)
+                pv_flat.push_back({vh[(size_t)h], false});
+            set_pieces(vflat_tid, std::move(pv_flat));
+        } else {
+            v_flat = make_feature(out_desc.c, out_desc.h, out_desc.w,
+                                  "attention vflat");
+            Slot& s = slots_[(size_t)vflat_tid];
             s.kind = Slot::Kind::Feature;
             s.feature = v_flat;
         }
@@ -1863,15 +1940,32 @@ private:
         const bool fuse_add = a.add_node >= 0 && pv_conv &&
             hd % 8 == 0 && (pv_k == 8 || pv_k % 16 == 0) &&
             consumers_[flat_tid].size() == 1;
+        // When the backend has a combined multi-head transpose, emit one
+        // concatenated transpose after all head softmax tasks. Each head gets
+        // a stride of align32(T) channels so its PV 1x1 conv can read a
+        // 32-aligned K view (the 16 padding channels stay zero). Otherwise
+        // keep the per-head transpose inside the q lanes.
+        const int probs_t_stride = (T + 31) & ~31;
+        const bool concat_transpose =
+            nh >= 2 && device_->supports_feature_transpose_concat() &&
+            T > 0 && T <= 1024 && T % 16 == 0 && T % 8 == 0 &&
+            (int64_t)nh * probs_t_stride <= 8192;
+        Tensor probs_t_all;
+        if (concat_transpose) {
+            probs_t_all = make_feature(nh * probs_t_stride, T, 1,
+                                       "attention probs transpose");
+        }
 
         // All heads and the final concat stay in the current program chunk.
         // Each head's q branch (qT, QK, softmax, probsT) and v branch (vT,
         // vF2N, vPack) are independent until the final PV convolution, so
         // they are emitted as separate lanes of one parallel batch: the q
         // lane and v lane of every head merge slice by slice, paying the
-        // driver barrier once per stage instead of once per head. A second
-        // batch then merges the PV convolutions of all heads. Within a slice
-        // each core still runs its own task chains in the original order.
+        // driver barrier once per stage instead of once per head. Per-head
+        // position-encoding convs, when split, form additional lanes in the
+        // same batch. A second batch then merges the PV convolutions of all
+        // heads. Within a slice each core still runs its own task chains in
+        // the original order.
         struct AttnHead {
             Tensor q_resh, k_resh, v_resh;
             Tensor qT, scores, probs, probs_t;
@@ -1887,23 +1981,44 @@ private:
             ah.v_resh = device_->reshape_feature(vh[(size_t)h], Shape({hd, T, 1}));
         }
         program_->begin_parallel_batch();
-        // The flat v copy is independent of the attention arithmetic and is
+        // Fallback when the position-encoding conv cannot be split per head:
+        // the flat v copy is independent of the attention arithmetic and is
         // only consumed later by the position-encoding branch, so it rides
         // the first batch as one more lane instead of a separate slice.
-        program_->begin_batch_lane();
-        program_->concat(vh_ptrs, v_flat);
-        // The depthwise position-encoding conv reads only vflat.  Run it
-        // immediately after the concat in this lane so the pe output is
-        // available to the PV batch, where it becomes each head's residual.
-        if (a.pe_node >= 0) {
-            try {
-                lower_conv(m, a.pe_node);
-            } catch (const rknpu::Error& e) {
-                fail(strfmt("rknpu: node %s (position encoding): %s",
-                            m.g.nodes[(size_t)a.pe_node].name.c_str(), e.what()));
+        if (!per_head_pe) {
+            program_->begin_batch_lane();
+            program_->concat(vh_ptrs, v_flat);
+            // The depthwise position-encoding conv reads only vflat.  Run it
+            // immediately after the concat in this lane so the pe output is
+            // available to the PV batch, where it becomes each head's residual.
+            if (a.pe_node >= 0) {
+                try {
+                    lower_conv(m, a.pe_node);
+                } catch (const rknpu::Error& e) {
+                    fail(strfmt("rknpu: node %s (position encoding): %s",
+                                m.g.nodes[(size_t)a.pe_node].name.c_str(), e.what()));
+                }
+            }
+            program_->end_batch_lane();
+        }
+        if (per_head_pe) {
+            // Each head's PE conv reads its V channel view directly. Separate
+            // lanes let the small depthwise convs run concurrently with the
+            // q/v branches instead of waiting behind a v lane's pack tasks.
+            for (int h = 0; h < nh; h++) {
+                program_->begin_batch_lane();
+                Tensor pe_slice = device_->create_feature_channel_view(
+                    pe_out.buffer(), Shape({hd, H, W}), (uint32_t)(h * hd));
+                try {
+                    program_->conv2d(vh[(size_t)h], pe_weights[(size_t)h],
+                                     pe_bias[(size_t)h], pe_slice, pe_attrs);
+                } catch (const rknpu::Error& e) {
+                    fail(strfmt("rknpu: node %s (position encoding): %s",
+                                m.g.nodes[(size_t)a.pe_node].name.c_str(), e.what()));
+                }
+                program_->end_batch_lane();
             }
         }
-        program_->end_batch_lane();
         for (int h = 0; h < nh; h++) {
             AttnHead& ah = heads[(std::size_t)h];
             // q branch lane
@@ -1944,9 +2059,14 @@ private:
             // scale/2, softmax(scale=2) is equivalent and the library skips
             // the full-tensor multiply.
             ah.probs = make_feature(T, T, 1, "attention probs");
-            program_->softmax(ah.scores, ah.probs, a.q_scaled ? 2.0f : a.scale);
-            ah.probs_t = make_feature(T, T, 1, "attention probs transpose");
-            program_->transpose_feature(ah.probs, ah.probs_t);
+            // Attention scores are bounded by the model's q/k ranges, so use
+            // the RKNPU fused shift+Exp softmax path.
+            program_->softmax(ah.scores, ah.probs,
+                              a.q_scaled ? 2.0f : a.scale, true);
+            if (!concat_transpose) {
+                ah.probs_t = make_feature(T, T, 1, "attention probs transpose");
+                program_->transpose_feature(ah.probs, ah.probs_t);
+            }
             program_->end_batch_lane();
 
             // v branch lane
@@ -1975,6 +2095,18 @@ private:
             program_->end_batch_lane();
         }
         program_->end_parallel_batch();
+        if (concat_transpose) {
+            std::vector<Tensor> probs_inputs;
+            probs_inputs.reserve((std::size_t)nh);
+            for (int h = 0; h < nh; h++)
+                probs_inputs.push_back(heads[(std::size_t)h].probs);
+            program_->transpose_feature_concat(probs_inputs, probs_t_all);
+            for (int h = 0; h < nh; h++) {
+                heads[(std::size_t)h].probs_t = device_->create_feature_channel_view(
+                    probs_t_all.buffer(), Shape({T, T, 1}),
+                    (uint32_t)(h * probs_t_stride));
+            }
+        }
         for (int h = 0; h < nh; h++) {
             const AttnHead& ah = heads[(std::size_t)h];
             qT_pieces.push_back({ah.qT, true});
@@ -1995,10 +2127,16 @@ private:
                 flat.buffer(), Shape({hd, H, W}), (uint32_t)(h * hd));
             Tensor out;
             if (pv_conv) {
-                Tensor probs_t_grid = pad_v_k
-                    ? device_->create_feature_view(
-                          ah.probs_t.buffer(), Shape({k_pad, H, W}))
-                    : device_->reshape_feature(ah.probs_t, Shape({T, H, W}));
+                Tensor probs_t_grid = concat_transpose
+                    ? device_->create_feature_channel_view(
+                          probs_t_all.buffer(),
+                          Shape({pad_v_k ? k_pad : T, H, W}),
+                          (uint32_t)(h * probs_t_stride))
+                    : (pad_v_k
+                           ? device_->create_feature_view(
+                                 ah.probs_t.buffer(), Shape({k_pad, H, W}))
+                           : device_->reshape_feature(ah.probs_t,
+                                                      Shape({T, H, W})));
                 if (fuse_add) {
                     Tensor pe_out = feature_of(
                         m.g.nodes[(size_t)a.pe_node].out[0]);
@@ -2013,7 +2151,15 @@ private:
                 out = device_->reshape_feature(out_grid, Shape({hd, T, 1}));
             } else {
                 out = device_->reshape_feature(out_grid, Shape({hd, T, 1}));
-                program_->matmul_native_a(ah.probs_t, ah.vB, out);
+                if (concat_transpose) {
+                    Tensor probs_t_a = device_->create_feature_channel_view(
+                        probs_t_all.buffer(),
+                        Shape({probs_t_stride, T, 1}),
+                        (uint32_t)(h * probs_t_stride));
+                    program_->matmul_native_a(probs_t_a, ah.vB, out);
+                } else {
+                    program_->matmul_native_a(ah.probs_t, ah.vB, out);
+                }
             }
             vattn_pieces.push_back({out, false});
             program_->end_batch_lane();
